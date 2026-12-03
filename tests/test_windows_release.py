@@ -245,7 +245,7 @@ def test_release_zip_preserves_bundle_tree_and_checksum(tmp_path: Path) -> None:
     assert release_version("0.1.0-rc.1") == "0.1.0-rc.1"
     (bundle / "release.json").write_text('{"version": "0.1.3"}', encoding="utf-8")
     assert launcher_title(bundle) == "Auto-DDG Cutline 0.1.3"
-    assert launcher_title() == "Auto-DDG Cutline 0.1.6"
+    assert launcher_title() == "Auto-DDG Cutline 0.1.7"
     with pytest.raises(argparse.ArgumentTypeError):
         release_version("../0.1.0")
 
