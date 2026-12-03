@@ -370,5 +370,19 @@ def test_time_gap_splits_only_without_overlap() -> None:
 
     assert passes.passes == (1, 1, 1, 2)
     assert passes.boundaries[1]["reason"] == (
-        "194 s gap and no overlap with the photos before it"
+        "194 s gap (usual 3.0 s) and no overlap with the photos before it"
     )
+
+
+def test_short_break_in_rapid_shooting_ends_a_pass_without_overlap() -> None:
+    """A 13 s break after 0.4 s intervals splits, as in colony 270-015."""
+    offsets: list[float] = [0.4 * index for index in range(10)]
+    offsets += [offsets[-1] + 13.4 + 0.4 * index for index in range(10)]
+    links: dict[tuple[int, int], int] = {(i, i + 1): 4000 for i in range(19) if i != 9}
+    # A weak cross-pass link far back is not enough to keep the pass.
+    links[(3, 10)] = 45
+
+    passes: CapturePasses = chain(offsets, links)
+
+    assert passes.passes == (1,) * 10 + (2,) * 10
+    assert passes.boundaries[1]["reason"].startswith("13 s gap (usual 0.4 s)")

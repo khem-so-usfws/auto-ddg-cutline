@@ -24,6 +24,10 @@ MIN_LINK_INLIERS: Final[int] = 24
 LOOKBACK_PHOTOS: Final[int] = 3
 # Matching a photo at least this far back in the pass means the terrain repeats.
 REVISIT_BACK_PHOTOS: Final[int] = 8
+# Without overlap, a gap this many times the usual interval (and at least
+# MIN_PAUSE_SECONDS) ends a pass even when it is shorter than the gap setting.
+PAUSE_FACTOR: Final[float] = 5.0
+MIN_PAUSE_SECONDS: Final[float] = 2.0
 # EXIF lives in the first APP1 segment, which is at most 64 KiB.
 JPEG_HEADER_BYTES: Final[int] = 128 * 1024
 TIFF_HEADER_BYTES: Final[int] = 1024 * 1024
@@ -359,8 +363,9 @@ def group_passes(
       starts a new pass, whatever the time gap.
     - A photo that overlaps one of the last few photos stays in that photo's
       pass, even after a long pause.
-    - A photo with no overlap to the last few photos starts a new pass only
-      when the time gap is also longer than the setting.
+    - A photo with no overlap to the last few photos starts a new pass when
+      the time gap is also a pause: five times the usual shooting interval
+      (at least 2 s), or longer than the gap setting.
 
     Args:
         times: Capture time per photo in input order.
@@ -405,6 +410,14 @@ def group_passes(
         members[number].append(index)
         passes[index] = number
 
+    # The camera's usual shooting interval sets what counts as a pause. A
+    # 13 s break is long when photos are taken every 0.4 s.
+    intervals: list[float] = sorted(seconds(a, b) for a, b in zip(order, order[1:]))
+    usual: float = intervals[len(intervals) // 2] if intervals else 0.0
+    pause: float = min(
+        settings.gap_seconds, max(PAUSE_FACTOR * usual, MIN_PAUSE_SECONDS)
+    )
+
     for position, index in enumerate(order):
         if position == 0:
             start(index, "first photo")
@@ -424,7 +437,7 @@ def group_passes(
             link(index, best) >= MIN_LINK_INLIERS
             and back >= REVISIT_BACK_PHOTOS
             and link(index, best) > nearest
-            and seconds(best, index) > settings.gap_seconds
+            and seconds(best, index) > pause
         ):
             start(index, "revisits terrain", best)
         elif linked:
@@ -434,9 +447,11 @@ def group_passes(
         elif links is None and gap <= settings.gap_seconds:
             members[current].append(index)
             passes[index] = current
-        elif gap > settings.gap_seconds:
+        elif gap > settings.gap_seconds or (links is not None and gap > pause):
             reason: str = f"{gap:.0f} s gap" + (
-                " and no overlap with the photos before it" if links is not None else ""
+                f" (usual {usual:.1f} s) and no overlap with the photos before it"
+                if links is not None
+                else ""
             )
             start(index, reason)
         else:
