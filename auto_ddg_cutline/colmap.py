@@ -44,7 +44,16 @@ PAIR_ID_BASE: int = 2147483647
 HELP_TIMEOUT_SECONDS: float = 30.0
 SEM_FAILCRITICALERRORS: int = 0x0001
 SEM_NOGPFAULTERRORBOX: int = 0x0002
+# SiftGPU's ProgramCU::CheckErrorCUDA prints "<location>:\t<CUDA error>" and keeps
+# running, so these lines can precede a native crash or a silent partial result.
+SIFTGPU_ERROR: re.Pattern[str] = re.compile(
+    r"(?:CuTexImage::\w+|PyramidCU::\w+|ComputeDescriptor|ComputeOrientation|"
+    r"FilterH|FilterV|ResizePyramid|CheckCudaDevice|cudaMemcpy2DToArray|"
+    r"cudaGLMapBufferObject|cudaSetDevice):\s+\S"
+)
+MAX_GPU_EVIDENCE_LINES: int = 20
 GPU_FAILURE: re.Pattern[str] = re.compile(
+    SIFTGPU_ERROR.pattern + r"|"
     r"no (?:compatible )?(?:cuda|hip|gpu)|"
     r"(?:cuda|gpu|siftgpu|cublas|device|cudaerror|hiperror).{0,140}"
     r"(?:not (?:enabled|supported|found|available|compiled)|error|failed|"
@@ -59,6 +68,9 @@ COLMAP_STAGES: dict[str, str] = {
     "mapper": "sparse_reconstruction",
     "model_converter": "model_conversion",
 }
+# COLMAP TwoViewGeometry configurations: UNDEFINED, DEGENERATE and WATERMARK.
+# The mapper ignores these pairs even when inlier rows are stored.
+EXCLUDED_GEOMETRY_CONFIGS: tuple[int, ...] = (0, 1, 7)
 PROCESSED: re.Pattern[str] = re.compile(r"Processed file \[(\d+)/(\d+)\]")
 
 
@@ -103,6 +115,26 @@ class VerifiedPair(TypedDict):
     inliers: int
 
 
+def gpu_lines(lines: list[str], pattern: re.Pattern[str] = GPU_FAILURE) -> list[str]:
+    """Collect a bounded number of distinct log lines that implicate the GPU.
+
+    Args:
+        lines: COLMAP output lines.
+        pattern: Expression that marks a line as GPU evidence.
+
+    Returns:
+        Stripped matching lines in their original order.
+    """
+    found: list[str] = []
+    for line in lines:
+        text: str = line.strip()
+        if text and text not in found and pattern.search(text):
+            found.append(text)
+            if len(found) == MAX_GPU_EVIDENCE_LINES:
+                break
+    return found
+
+
 class ColmapError(ValueError):
     """A subprocess failure with the full command output retained in its log."""
 
@@ -113,6 +145,8 @@ class ColmapError(ValueError):
         self.log: Path = log
         self.returncode: int = returncode
         self.gpu_related: bool = bool(GPU_FAILURE.search(output))
+        # Keep the exact lines that implicate the device for the run manifest.
+        self.gpu_evidence: list[str] = gpu_lines(output.splitlines())
         # Windows native crashes may carry an NTSTATUS with or without a sign.
         self.exit_status: str = str(returncode)
         if os.name == "nt" and returncode & 0x80000000:
@@ -134,6 +168,8 @@ class Colmap:
     report: RunReport | None = None
     feature_max_edge: int | None = None
     feature_pixel_percent: float | None = None
+    gpu_evidence: list[dict[str, Any]] = field(default_factory=list)
+    streamed_gpu_lines: list[str] = field(default_factory=list)
 
     def run(self, command: list[str], log: Path) -> str:
         """Stream processing commands and bound the wait for setup help."""
@@ -170,11 +206,29 @@ class Colmap:
                     output, code = self.read_help(argv, log)
                     gpu_error: bool = False
                 else:
+                    self.streamed_gpu_lines = []
                     output, code, gpu_error = self.stream(argv, log)
                 timing["returncode"] = code
+                # A successful exit keeps only SiftGPU's explicit CUDA errors, which
+                # can leave photos without features while COLMAP still returns 0.
+                lines: list[str] = gpu_lines(
+                    self.streamed_gpu_lines,
+                    GPU_FAILURE if code else SIFTGPU_ERROR,
+                )
+                if lines:
+                    self.gpu_evidence.append(
+                        {
+                            "command": command[0],
+                            "attempt": attempt,
+                            "log_path": str(log),
+                            "returncode": code,
+                            "lines": lines,
+                        }
+                    )
                 if code:
                     error: ColmapError = ColmapError(command[0], output, log, code)
                     error.gpu_related |= gpu_error
+                    error.gpu_evidence = gpu_lines([*lines, *error.gpu_evidence])
                     raise error
                 timing["status"] = "completed"
                 return output
@@ -246,8 +300,13 @@ class Colmap:
                         for line in pipe:
                             output.write(line)
                             tail.append(line)
-                            if not gpu_error and GPU_FAILURE.search(line):
+                            if GPU_FAILURE.search(line):
                                 gpu_error = True
+                                if (
+                                    len(self.streamed_gpu_lines)
+                                    < MAX_GPU_EVIDENCE_LINES
+                                ):
+                                    self.streamed_gpu_lines.append(line)
                             self.show_child_progress(line)
                     except (OSError, ValueError) as error:
                         failure.append(error)
@@ -404,6 +463,14 @@ def stage_photos(
         if not success:
             raise OSError(f"Cannot stage the native pixel grid for {path.name}.")
         (folder / name).write_bytes(png.tobytes())
+        if index == 1 and len(paths) > 1:
+            # Lossless staging can need several GB; say so before it is spent.
+            estimate: float = png.nbytes * len(paths) / 1024**3
+            print(
+                f"Staging {len(paths)} lossless copies, about {estimate:.1f} GB in "
+                f"{folder}.",
+                flush=True,
+            )
         photos[name] = Photo(
             path,
             width,
@@ -496,6 +563,27 @@ def inspect_flags(engine: Colmap, job: Path) -> tuple[str, Flags]:
     )
 
 
+def usable_geometry(connection: sqlite3.Connection) -> str:
+    """Build the SQL condition for verified pairs COLMAP's mapper would use.
+
+    Args:
+        connection: Open COLMAP database.
+
+    Returns:
+        A WHERE clause fragment that keeps pairs with inlier rows and skips
+        undefined, degenerate and watermark geometries when the database
+        records a configuration.
+    """
+    columns: set[str] = {
+        row[1] for row in connection.execute("PRAGMA table_info(two_view_geometries)")
+    }
+    condition: str = "rows > 0"
+    if "config" in columns:
+        excluded: str = ", ".join(map(str, EXCLUDED_GEOMETRY_CONFIGS))
+        condition += f" AND config NOT IN ({excluded})"
+    return condition
+
+
 def verified_pairs(database: Path, photos: dict[str, Photo]) -> list[VerifiedPair]:
     """Read geometrically verified pair counts from the COLMAP database."""
     uri: str = f"{database.resolve().as_uri()}?mode=ro"
@@ -510,7 +598,8 @@ def verified_pairs(database: Path, photos: dict[str, Photo]) -> list[VerifiedPai
         results: list[VerifiedPair] = []
         # COLMAP encodes pair IDs using the maximum signed 32-bit image ID.
         for pair_id, count in connection.execute(
-            "SELECT pair_id, rows FROM two_view_geometries WHERE rows > 0 ORDER BY pair_id"
+            "SELECT pair_id, rows FROM two_view_geometries "
+            f"WHERE {usable_geometry(connection)} ORDER BY pair_id"
         ):
             first: int
             second: int
@@ -836,6 +925,7 @@ def indexed_matches(
         ids: dict[str, int] = dict(
             connection.execute("SELECT name, image_id FROM images")
         )
+        condition: str = usable_geometry(connection)
         keypoints: dict[int, Coordinates] = {}
         for image_id, rows, cols, raw in connection.execute(
             "SELECT image_id, rows, cols, data FROM keypoints WHERE rows > 0"
@@ -857,7 +947,7 @@ def indexed_matches(
             low, high = sorted((first_id, second_id))
             row: tuple[int, int, bytes | None] | None = connection.execute(
                 "SELECT rows, cols, data FROM two_view_geometries "
-                "WHERE pair_id = ? AND rows > 0",
+                f"WHERE pair_id = ? AND {condition}",
                 (low * PAIR_ID_BASE + high,),
             ).fetchone()
             if row is None:

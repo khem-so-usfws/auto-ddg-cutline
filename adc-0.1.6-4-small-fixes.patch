@@ -1,0 +1,254 @@
+From c7dd1269876c2b7bdad31bb69c94f70ee2a7964b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 00:17:47 +0000
+Subject: [PATCH] Skip watermark geometries, clip edge groups, clear stale
+ refinements
+
+Verified pairs now exclude COLMAP's UNDEFINED, DEGENERATE and WATERMARK
+geometries, matching the mapper. protect_group vertices on or past the
+photo edge are clipped instead of aborting refinement. Starting a
+refinement clears the previous refined review so a failed run cannot be
+exported, and staging reports its expected disk use first.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01VFsmNjYHptGvudujxCyEZB
+---
+ auto_ddg_cutline/colmap.py            |  38 +++++++++-
+ auto_ddg_cutline/launcher_workflow.py |  10 ++-
+ auto_ddg_cutline/windows_launcher.py  |   6 +-
+ tests/test_small_fixes.py             | 101 ++++++++++++++++++++++++++
+ 4 files changed, 151 insertions(+), 4 deletions(-)
+ create mode 100644 tests/test_small_fixes.py
+
+diff --git a/auto_ddg_cutline/colmap.py b/auto_ddg_cutline/colmap.py
+index cddb6c7..6457165 100644
+--- a/auto_ddg_cutline/colmap.py
++++ b/auto_ddg_cutline/colmap.py
+@@ -68,6 +68,9 @@ COLMAP_STAGES: dict[str, str] = {
+     "mapper": "sparse_reconstruction",
+     "model_converter": "model_conversion",
+ }
++# COLMAP TwoViewGeometry configurations: UNDEFINED, DEGENERATE and WATERMARK.
++# The mapper ignores these pairs even when inlier rows are stored.
++EXCLUDED_GEOMETRY_CONFIGS: tuple[int, ...] = (0, 1, 7)
+ PROCESSED: re.Pattern[str] = re.compile(r"Processed file \[(\d+)/(\d+)\]")
+ 
+ 
+@@ -460,6 +463,14 @@ def stage_photos(
+         if not success:
+             raise OSError(f"Cannot stage the native pixel grid for {path.name}.")
+         (folder / name).write_bytes(png.tobytes())
++        if index == 1 and len(paths) > 1:
++            # Lossless staging can need several GB; say so before it is spent.
++            estimate: float = png.nbytes * len(paths) / 1024**3
++            print(
++                f"Staging {len(paths)} lossless copies, about {estimate:.1f} GB in "
++                f"{folder}.",
++                flush=True,
++            )
+         photos[name] = Photo(
+             path,
+             width,
+@@ -552,6 +563,27 @@ def inspect_flags(engine: Colmap, job: Path) -> tuple[str, Flags]:
+     )
+ 
+ 
++def usable_geometry(connection: sqlite3.Connection) -> str:
++    """Build the SQL condition for verified pairs COLMAP's mapper would use.
++
++    Args:
++        connection: Open COLMAP database.
++
++    Returns:
++        A WHERE clause fragment that keeps pairs with inlier rows and skips
++        undefined, degenerate and watermark geometries when the database
++        records a configuration.
++    """
++    columns: set[str] = {
++        row[1] for row in connection.execute("PRAGMA table_info(two_view_geometries)")
++    }
++    condition: str = "rows > 0"
++    if "config" in columns:
++        excluded: str = ", ".join(map(str, EXCLUDED_GEOMETRY_CONFIGS))
++        condition += f" AND config NOT IN ({excluded})"
++    return condition
++
++
+ def verified_pairs(database: Path, photos: dict[str, Photo]) -> list[VerifiedPair]:
+     """Read geometrically verified pair counts from the COLMAP database."""
+     uri: str = f"{database.resolve().as_uri()}?mode=ro"
+@@ -566,7 +598,8 @@ def verified_pairs(database: Path, photos: dict[str, Photo]) -> list[VerifiedPai
+         results: list[VerifiedPair] = []
+         # COLMAP encodes pair IDs using the maximum signed 32-bit image ID.
+         for pair_id, count in connection.execute(
+-            "SELECT pair_id, rows FROM two_view_geometries WHERE rows > 0 ORDER BY pair_id"
++            "SELECT pair_id, rows FROM two_view_geometries "
++            f"WHERE {usable_geometry(connection)} ORDER BY pair_id"
+         ):
+             first: int
+             second: int
+@@ -892,6 +925,7 @@ def indexed_matches(
+         ids: dict[str, int] = dict(
+             connection.execute("SELECT name, image_id FROM images")
+         )
++        condition: str = usable_geometry(connection)
+         keypoints: dict[int, Coordinates] = {}
+         for image_id, rows, cols, raw in connection.execute(
+             "SELECT image_id, rows, cols, data FROM keypoints WHERE rows > 0"
+@@ -913,7 +947,7 @@ def indexed_matches(
+             low, high = sorted((first_id, second_id))
+             row: tuple[int, int, bytes | None] | None = connection.execute(
+                 "SELECT rows, cols, data FROM two_view_geometries "
+-                "WHERE pair_id = ? AND rows > 0",
++                f"WHERE pair_id = ? AND {condition}",
+                 (low * PAIR_ID_BASE + high,),
+             ).fetchone()
+             if row is None:
+diff --git a/auto_ddg_cutline/launcher_workflow.py b/auto_ddg_cutline/launcher_workflow.py
+index aaf453b..c03c20a 100644
+--- a/auto_ddg_cutline/launcher_workflow.py
++++ b/auto_ddg_cutline/launcher_workflow.py
+@@ -277,7 +277,15 @@ def read_protected_polygons(photo: Photo) -> list[list[list[float]]]:
+             continue
+         if shape.get("shape_type") != "polygon":
+             raise ValueError(f"{photo.path.name}: protect_group must label a polygon.")
+-        points: Coordinates = source_points(shape.get("points"), photo, 3)
++        points: Coordinates = np.asarray(shape.get("points"), dtype=np.float64)
++        if points.ndim != 2 or points.shape[1:] != (2,) or len(points) < 3:
++            raise ValueError(
++                f"{photo.path.name}: protect_group needs at least three points."
++            )
++        if not np.isfinite(points).all():
++            raise ValueError(f"{photo.path.name}: protect_group has invalid points.")
++        # A loose outline may be dragged to or past the photo edge in DDG.
++        points = np.clip(points, 0, [photo.width - 1, photo.height - 1])
+         if not simple_polygon(points):
+             raise ValueError(
+                 f"{photo.path.name}: protect_group must be a simple polygon."
+diff --git a/auto_ddg_cutline/windows_launcher.py b/auto_ddg_cutline/windows_launcher.py
+index e7d1421..7df0cd0 100644
+--- a/auto_ddg_cutline/windows_launcher.py
++++ b/auto_ddg_cutline/windows_launcher.py
+@@ -1158,7 +1158,11 @@ class Launcher:
+             args.append("--verbose")
+         if self.profile.get():
+             args.append("--profile-resources")
+-        self.launch(args, "Refining cutlines")
++        if self.launch(args, "Refining cutlines"):
++            # A failed or cancelled run must not leave the previous one exportable.
++            self.refined_review = None
++            self.can_export_refined = False
++            self.update_controls()
+ 
+     def export_refinement(self) -> None:
+         """Append refined drafts to the selected DDG photo folder."""
+diff --git a/tests/test_small_fixes.py b/tests/test_small_fixes.py
+new file mode 100644
+index 0000000..9b9da24
+--- /dev/null
++++ b/tests/test_small_fixes.py
+@@ -0,0 +1,101 @@
++"""Geometry filtering, edge clipping and other 0.1.6 corrections."""
++
++from __future__ import annotations
++
++import json
++import sqlite3
++from contextlib import closing
++from pathlib import Path
++
++import numpy as np
++import pytest
++
++from auto_ddg_cutline.colmap import (
++    PAIR_ID_BASE,
++    VerifiedPair,
++    indexed_matches,
++    verified_pairs,
++)
++from auto_ddg_cutline.colmap_model import Photo
++from auto_ddg_cutline.launcher_workflow import read_protected_polygons
++
++PHOTOS: list[Photo] = [
++    Photo(Path(f"IMG_{index}.JPG"), 100, 80, f"{index:06}.png", "x")
++    for index in (1, 2, 3)
++]
++
++
++def write_database(path: Path) -> None:
++    """Store one usable pair and one watermark pair, as COLMAP 4 does.
++
++    Args:
++        path: New SQLite database file.
++    """
++    keypoints: bytes = np.arange(40, dtype="<f4").reshape(20, 2).tobytes()
++    matches: bytes = np.repeat(np.arange(20, dtype="<u4"), 2).tobytes()
++    with closing(sqlite3.connect(path)) as connection:
++        connection.executescript(
++            "CREATE TABLE images (image_id INTEGER, name TEXT);"
++            "CREATE TABLE keypoints (image_id INTEGER, rows INTEGER, cols INTEGER, data BLOB);"
++            "CREATE TABLE two_view_geometries "
++            "(pair_id INTEGER, rows INTEGER, cols INTEGER, data BLOB, config INTEGER);"
++        )
++        for image_id, photo in enumerate(PHOTOS, start=1):
++            connection.execute(
++                "INSERT INTO images VALUES (?, ?)", (image_id, photo.staged_name)
++            )
++            connection.execute(
++                "INSERT INTO keypoints VALUES (?, 20, 2, ?)", (image_id, keypoints)
++            )
++        # Config 2 is CALIBRATED; 7 is WATERMARK and is skipped by the mapper.
++        for low, high, config in ((1, 2, 2), (2, 3, 7)):
++            connection.execute(
++                "INSERT INTO two_view_geometries VALUES (?, 20, 2, ?, ?)",
++                (low * PAIR_ID_BASE + high, matches, config),
++            )
++        connection.commit()
++
++
++def test_watermark_geometries_are_not_overlaps(tmp_path: Path) -> None:
++    """Only geometries the COLMAP mapper would use count as verified."""
++    database: Path = tmp_path / "database.db"
++    write_database(database)
++    photos: dict[str, Photo] = {photo.staged_name: photo for photo in PHOTOS}
++
++    pairs: list[VerifiedPair] = verified_pairs(database, photos)
++
++    assert pairs == [{"images": ["IMG_1.JPG", "IMG_2.JPG"], "inliers": 20}]
++    assert set(indexed_matches(database, PHOTOS, [(0, 1), (1, 2)])) == {(0, 1)}
++
++
++def test_protect_group_on_the_photo_edge_is_clipped(tmp_path: Path) -> None:
++    """A loose outline dragged past the border is kept inside the photo."""
++    photo: Photo = Photo(tmp_path / "IMG_1.JPG", 100, 80, "000001.png", "x")
++    shape: dict[str, object] = {
++        "label": "protect_group",
++        "shape_type": "polygon",
++        "points": [[90, 10], [100, 10], [104.5, 82], [90, 70]],
++    }
++    photo.path.with_suffix(".json").write_text(
++        json.dumps({"shapes": [shape]}), encoding="utf-8"
++    )
++
++    assert read_protected_polygons(photo) == [
++        [[90.0, 10.0], [99.0, 10.0], [99.0, 79.0], [90.0, 70.0]]
++    ]
++
++
++def test_protect_group_with_nonfinite_points_is_rejected(tmp_path: Path) -> None:
++    """Clipping never hides a corrupt outline."""
++    photo: Photo = Photo(tmp_path / "IMG_1.JPG", 100, 80, "000001.png", "x")
++    shape: dict[str, object] = {
++        "label": "protect_group",
++        "shape_type": "polygon",
++        "points": [[1, 1], [20, 1], [None, 30]],
++    }
++    photo.path.with_suffix(".json").write_text(
++        json.dumps({"shapes": [shape]}), encoding="utf-8"
++    )
++
++    with pytest.raises(ValueError, match="invalid points"):
++        read_protected_polygons(photo)
+-- 
+2.43.0
+

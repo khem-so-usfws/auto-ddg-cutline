@@ -83,7 +83,7 @@ def reduced_frame(frame: Frame, max_edge: int) -> Frame:
         max(1, round(height * factor)),
     )
     gray: Pixels = cv2.resize(frame.gray, size, interpolation=cv2.INTER_AREA)
-    return replace(frame, gray=gray, protected_polygons=())
+    return replace(frame, gray=gray, protected_polygons=(), protected_margins=())
 
 
 def working_points(frame: Frame, points: Coordinates) -> Coordinates:

@@ -1,0 +1,650 @@
+From 63424af7b2b6f11eecd0e93b934e341e99300f4a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 00:14:19 +0000
+Subject: [PATCH] Record SiftGPU CUDA errors and probe GPU extraction on a real
+ photo
+
+SiftGPU prints "<location>:\t<CUDA error>" and keeps running, so a
+texture bind failure before a native crash was not classified as a GPU
+failure and Auto did not fall back. Those lines now count as GPU
+evidence, are saved in run.json, and photos left without features
+after such errors trigger the CPU retry in Auto mode. Test GPU also
+extracts one real survey photo at native size and reports the SiftGPU
+first-octave edge, features, time and peak GPU memory.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01VFsmNjYHptGvudujxCyEZB
+---
+ auto_ddg_cutline/colmap.py            |  58 ++++++-
+ auto_ddg_cutline/launcher_workflow.py | 129 +++++++++++++++-
+ auto_ddg_cutline/milestone2.py        |  35 ++++-
+ auto_ddg_cutline/windows_launcher.py  |  15 +-
+ tests/test_gpu_evidence.py            | 215 ++++++++++++++++++++++++++
+ 5 files changed, 438 insertions(+), 14 deletions(-)
+ create mode 100644 tests/test_gpu_evidence.py
+
+diff --git a/auto_ddg_cutline/colmap.py b/auto_ddg_cutline/colmap.py
+index dbb7a0a..cddb6c7 100644
+--- a/auto_ddg_cutline/colmap.py
++++ b/auto_ddg_cutline/colmap.py
+@@ -44,7 +44,16 @@ PAIR_ID_BASE: int = 2147483647
+ HELP_TIMEOUT_SECONDS: float = 30.0
+ SEM_FAILCRITICALERRORS: int = 0x0001
+ SEM_NOGPFAULTERRORBOX: int = 0x0002
++# SiftGPU's ProgramCU::CheckErrorCUDA prints "<location>:\t<CUDA error>" and keeps
++# running, so these lines can precede a native crash or a silent partial result.
++SIFTGPU_ERROR: re.Pattern[str] = re.compile(
++    r"(?:CuTexImage::\w+|PyramidCU::\w+|ComputeDescriptor|ComputeOrientation|"
++    r"FilterH|FilterV|ResizePyramid|CheckCudaDevice|cudaMemcpy2DToArray|"
++    r"cudaGLMapBufferObject|cudaSetDevice):\s+\S"
++)
++MAX_GPU_EVIDENCE_LINES: int = 20
+ GPU_FAILURE: re.Pattern[str] = re.compile(
++    SIFTGPU_ERROR.pattern + r"|"
+     r"no (?:compatible )?(?:cuda|hip|gpu)|"
+     r"(?:cuda|gpu|siftgpu|cublas|device|cudaerror|hiperror).{0,140}"
+     r"(?:not (?:enabled|supported|found|available|compiled)|error|failed|"
+@@ -103,6 +112,26 @@ class VerifiedPair(TypedDict):
+     inliers: int
+ 
+ 
++def gpu_lines(lines: list[str], pattern: re.Pattern[str] = GPU_FAILURE) -> list[str]:
++    """Collect a bounded number of distinct log lines that implicate the GPU.
++
++    Args:
++        lines: COLMAP output lines.
++        pattern: Expression that marks a line as GPU evidence.
++
++    Returns:
++        Stripped matching lines in their original order.
++    """
++    found: list[str] = []
++    for line in lines:
++        text: str = line.strip()
++        if text and text not in found and pattern.search(text):
++            found.append(text)
++            if len(found) == MAX_GPU_EVIDENCE_LINES:
++                break
++    return found
++
++
+ class ColmapError(ValueError):
+     """A subprocess failure with the full command output retained in its log."""
+ 
+@@ -113,6 +142,8 @@ class ColmapError(ValueError):
+         self.log: Path = log
+         self.returncode: int = returncode
+         self.gpu_related: bool = bool(GPU_FAILURE.search(output))
++        # Keep the exact lines that implicate the device for the run manifest.
++        self.gpu_evidence: list[str] = gpu_lines(output.splitlines())
+         # Windows native crashes may carry an NTSTATUS with or without a sign.
+         self.exit_status: str = str(returncode)
+         if os.name == "nt" and returncode & 0x80000000:
+@@ -134,6 +165,8 @@ class Colmap:
+     report: RunReport | None = None
+     feature_max_edge: int | None = None
+     feature_pixel_percent: float | None = None
++    gpu_evidence: list[dict[str, Any]] = field(default_factory=list)
++    streamed_gpu_lines: list[str] = field(default_factory=list)
+ 
+     def run(self, command: list[str], log: Path) -> str:
+         """Stream processing commands and bound the wait for setup help."""
+@@ -170,11 +203,29 @@ class Colmap:
+                     output, code = self.read_help(argv, log)
+                     gpu_error: bool = False
+                 else:
++                    self.streamed_gpu_lines = []
+                     output, code, gpu_error = self.stream(argv, log)
+                 timing["returncode"] = code
++                # A successful exit keeps only SiftGPU's explicit CUDA errors, which
++                # can leave photos without features while COLMAP still returns 0.
++                lines: list[str] = gpu_lines(
++                    self.streamed_gpu_lines,
++                    GPU_FAILURE if code else SIFTGPU_ERROR,
++                )
++                if lines:
++                    self.gpu_evidence.append(
++                        {
++                            "command": command[0],
++                            "attempt": attempt,
++                            "log_path": str(log),
++                            "returncode": code,
++                            "lines": lines,
++                        }
++                    )
+                 if code:
+                     error: ColmapError = ColmapError(command[0], output, log, code)
+                     error.gpu_related |= gpu_error
++                    error.gpu_evidence = gpu_lines([*lines, *error.gpu_evidence])
+                     raise error
+                 timing["status"] = "completed"
+                 return output
+@@ -246,8 +297,13 @@ class Colmap:
+                         for line in pipe:
+                             output.write(line)
+                             tail.append(line)
+-                            if not gpu_error and GPU_FAILURE.search(line):
++                            if GPU_FAILURE.search(line):
+                                 gpu_error = True
++                                if (
++                                    len(self.streamed_gpu_lines)
++                                    < MAX_GPU_EVIDENCE_LINES
++                                ):
++                                    self.streamed_gpu_lines.append(line)
+                             self.show_child_progress(line)
+                     except (OSError, ValueError) as error:
+                         failure.append(error)
+diff --git a/auto_ddg_cutline/launcher_workflow.py b/auto_ddg_cutline/launcher_workflow.py
+index 3d6944f..aaf453b 100644
+--- a/auto_ddg_cutline/launcher_workflow.py
++++ b/auto_ddg_cutline/launcher_workflow.py
+@@ -13,8 +13,18 @@ import cv2
+ import numpy as np
+ from numpy.typing import NDArray
+ 
+-from .benchmark import replace_manifest
+-from .colmap import Colmap, Device, Flags, find_colmap, inspect_flags
++from .benchmark import ResourceSampler, RunReport, replace_manifest
++from .colmap import (
++    Colmap,
++    ColmapError,
++    Device,
++    Flags,
++    extract_and_match,
++    find_colmap,
++    inspect_flags,
++    matching_counts,
++    stage_photos,
++)
+ from .colmap_model import Photo
+ from .geometry import MIN_CUTLINE_MATCHES, Coordinates
+ from .milestone2 import run_colmap
+@@ -466,13 +476,121 @@ def sample_photos(folder: Path) -> list[Path]:
+     return photos
+ 
+ 
+-def test_installation(path: str, job: Path, *, gpu: bool) -> int:
++def probe_gpu_extraction(
++    path: str, job: Path, photo: Path, max_edge: int | None = None
++) -> dict[str, Any]:
++    """Extract one real survey photo on the GPU at the size a run would use.
++
++    Args:
++        path: Path to the COLMAP launcher or executable.
++        job: Empty directory for the probe's staged image, logs and manifest.
++        photo: Survey photo to extract.
++        max_edge: Extraction long edge, or None for the photo's native edge.
++
++    Returns:
++        The probe manifest, also saved as run.json in `job`.
++
++    Raises:
++        ValueError: If extraction fails or reports CUDA errors.
++    """
++    manifest: dict[str, Any] = {
++        "output": "gpu-probe",
++        "status": "running",
++        "photo": photo.name,
++        "device_requested": "gpu",
++    }
++    report: RunReport = RunReport(job / "run.json", manifest, False)
++    sampler: ResourceSampler = ResourceSampler(True)
++    print(f"{MANIFEST_PREFIX}{report.path}", flush=True)
++    engine: Colmap = find_colmap(path)
++    engine.report = report
++    engine.feature_max_edge = max_edge
++    manifest["commands"] = engine.commands
++    manifest["command_timings"] = engine.command_timings
++    manifest["gpu_evidence"] = engine.gpu_evidence
++    try:
++        with report.phase("setup"):
++            version: str
++            flags: Flags
++            version, flags = inspect_flags(engine, job)
++            manifest["colmap_version"] = version
++        with report.phase("staging"):
++            staged: dict[str, Photo] = stage_photos([photo], job / "images")
++        source: Photo = next(iter(staged.values()))
++        edge: int = min(
++            max(source.width, source.height),
++            max_edge or max(source.width, source.height),
++        )
++        manifest.update(
++            extraction_long_edge=edge,
++            gpu_first_octave_long_edge=2 * edge,
++            photo_size=[source.width, source.height],
++        )
++        database: Path = extract_and_match(engine, flags, job, "gpu", staged, 1)
++        descriptors: int = matching_counts(database, staged)["descriptors"][photo.name]
++        manifest["descriptors"] = descriptors
++        if not descriptors or engine.gpu_evidence:
++            raise ValueError(
++                "GPU extraction did not complete cleanly. See gpu_evidence in run.json."
++            )
++        manifest["status"] = "complete"
++    except (ColmapError, ValueError, OSError) as error:
++        manifest.update(status="failure", error=str(error))
++        if isinstance(error, ColmapError):
++            manifest["failure"] = {
++                "subcommand": error.command,
++                "exit_status": error.exit_status,
++                "log_path": str(error.log),
++                "gpu_related": error.gpu_related,
++                "gpu_evidence": error.gpu_evidence,
++            }
++        raise
++    finally:
++        manifest["resources"] = sampler.close()
++        report.finish()
++    return manifest
++
++
++def describe_probe(manifest: dict[str, Any]) -> str:
++    """Summarize a GPU probe in one line for the launcher output.
++
++    Args:
++        manifest: The probe manifest from `probe_gpu_extraction`.
++
++    Returns:
++        Photo, extraction size, feature count, time and peak GPU memory.
++    """
++    seconds: float = sum(
++        stage["elapsed_seconds"]
++        for stage in manifest.get("stage_timings", [])
++        if stage["stage"] == "feature_extraction"
++    )
++    peaks: dict[str, int] | None = manifest.get("resources", {}).get(
++        "sampled_peak_gpu_device_memory_bytes"
++    )
++    memory: str = (
++        f"{max(peaks.values()) / 1024**3:.2f} GB peak GPU memory"
++        if peaks
++        else "GPU memory not sampled"
++    )
++    return (
++        f"GPU probe passed on {manifest['photo']}: long edge "
++        f"{manifest['extraction_long_edge']} px (SiftGPU first octave about "
++        f"{manifest['gpu_first_octave_long_edge']} px), {manifest['descriptors']} "
++        f"features in {seconds:.1f}s, {memory}."
++    )
++
++
++def test_installation(
++    path: str, job: Path, *, gpu: bool, photo: Path | None = None
++) -> int:
+     """Check the chosen COLMAP installation in the launcher worker.
+ 
+     Args:
+         path: Path to the COLMAP launcher or executable.
+         job: Directory for the probe and its logs.
+         gpu: Whether to run a GPU match on a synthetic overlapping pair.
++        photo: Optional survey photo to extract on the GPU at native size.
+ 
+     Returns:
+         The worker exit status.
+@@ -506,6 +624,11 @@ def test_installation(path: str, job: Path, *, gpu: bool) -> int:
+             "The GPU test produced no usable verified overlap. See the run logs."
+         )
+     print("GPU test passed. Both photos produced features and a verified overlap.")
++    if photo is not None:
++        # The synthetic pair is tiny. Refinement extracts survey photos at native size.
++        probe: Path = job / "native-probe"
++        probe.mkdir()
++        print(describe_probe(probe_gpu_extraction(path, probe, photo)), flush=True)
+     return 0
+ 
+ 
+diff --git a/auto_ddg_cutline/milestone2.py b/auto_ddg_cutline/milestone2.py
+index 257d999..c7a4716 100644
+--- a/auto_ddg_cutline/milestone2.py
++++ b/auto_ddg_cutline/milestone2.py
+@@ -196,6 +196,7 @@ def match_cutline_pairs(
+         """Run matching in a device-specific database and summarize its results."""
+         start: float = perf_counter()
+         first_command: int = len(engine.commands)
++        first_evidence: int = len(engine.gpu_evidence)
+         record: dict[str, Any] = {"device": selected_device, "status": "running"}
+         attempts.append(record)
+         manifest["device_used"] = selected_device
+@@ -217,6 +218,9 @@ def match_cutline_pairs(
+             raise
+         finally:
+             record["elapsed_seconds"] = round(perf_counter() - start, 3)
++            evidence: list[dict[str, Any]] = engine.gpu_evidence[first_evidence:]
++            if evidence:
++                record["gpu_evidence"] = evidence
+         usable: int = sum(
+             len(points) >= MIN_CUTLINE_MATCHES for points, _ in candidates.values()
+         )
+@@ -235,6 +239,10 @@ def match_cutline_pairs(
+                     cpu_threads if selected_device == "cpu" else None
+                 ),
+                 "effective_feature_max_edge": max(batches),
++                # COLMAP's default SIFT first_octave of -1 doubles the image in SiftGPU.
++                "gpu_first_octave_long_edge": (
++                    2 * max(batches) if selected_device == "gpu" else None
++                ),
+                 "feature_pixel_percent": engine.feature_pixel_percent,
+                 "extraction_batches": [
+                     {"max_long_edge": edge, "staged_images": names}
+@@ -251,13 +259,22 @@ def match_cutline_pairs(
+             usable_cutline_pairs=usable,
+             **counts,
+         )
+-        extracted: int = sum(count > 0 for count in counts["descriptors"].values())
++        missing: list[str] = [
++            name for name, count in counts["descriptors"].items() if not count
++        ]
++        record["photos_without_descriptors"] = missing
+         print(
+-            f"COLMAP {selected_device}: descriptors in {extracted}/{len(photos)} photos, "
++            f"COLMAP {selected_device}: descriptors in {len(photos) - len(missing)}/{len(photos)} photos, "
+             f"{counts['raw_matched_pairs']} raw matched pairs, {len(verified)} verified pairs, "
+             f"{usable} usable handoff pairs.",
+             flush=True,
+         )
++        if missing:
++            print(
++                f"No features in {len(missing)} photo(s): {', '.join(missing[:5])}"
++                f"{' …' if len(missing) > 5 else ''}. See run.json.",
++                flush=True,
++            )
+         return candidates, assets
+ 
+     def remember_fallback(reason: str) -> None:
+@@ -278,9 +295,16 @@ def match_cutline_pairs(
+             for pair in attempts[-1]["verified_pairs"]
+         )
+     )
+-    if device == "auto" and used == "gpu" and not usable:
++    # SiftGPU can report CUDA errors and still exit 0, leaving some photos empty.
++    partial: bool = bool(
++        attempts[-1]["photos_without_descriptors"] and attempts[-1].get("gpu_evidence")
++    )
++    if device == "auto" and used == "gpu" and (not usable or partial):
+         message: str = (
+-            "GPU matching yielded zero usable verified pairs for this mode. Retrying on CPU."
++            "GPU extraction reported CUDA errors and left photos without features. "
++            "Retrying on CPU."
++            if partial
++            else "GPU matching yielded zero usable verified pairs for this mode. Retrying on CPU."
+         )
+         remember_fallback(message)
+         print(message, flush=True)
+@@ -573,6 +597,7 @@ def run_colmap(
+                 engine.feature_pixel_percent = feature_pixel_percent
+                 manifest["commands"] = engine.commands
+                 manifest["command_timings"] = engine.command_timings
++                manifest["gpu_evidence"] = engine.gpu_evidence
+                 version: str
+                 version, flags = inspect_flags(engine, job)
+                 manifest["colmap_version"] = version
+@@ -956,6 +981,8 @@ def run_colmap(
+                 "returncode": error.returncode,
+                 "exit_status": error.exit_status,
+                 "log_path": str(error.log),
++                "gpu_related": error.gpu_related,
++                "gpu_evidence": error.gpu_evidence,
+             }
+         raise ValueError(f"{error}\nRun manifest: {job / 'run.json'}") from error
+     finally:
+diff --git a/auto_ddg_cutline/windows_launcher.py b/auto_ddg_cutline/windows_launcher.py
+index e46bc47..e7d1421 100644
+--- a/auto_ddg_cutline/windows_launcher.py
++++ b/auto_ddg_cutline/windows_launcher.py
+@@ -257,11 +257,12 @@ def run_worker() -> int:
+             flag: str
+             path: str
+             folder: str
+-            flag, path, folder = sys.argv[1:]
++            flag, path, folder = sys.argv[1:4]
+             jobs: Path = Path(folder)
+             jobs.mkdir(parents=True, exist_ok=True)
+             job: Path = Path(tempfile.mkdtemp(prefix="colmap-check-", dir=jobs))
+-            return test_installation(path, job, gpu=flag == "--test-gpu")
++            photo: Path | None = Path(sys.argv[4]) if sys.argv[4:5] else None
++            return test_installation(path, job, gpu=flag == "--test-gpu", photo=photo)
+         if sys.argv[1:2] == ["--export-review"]:
+             manifest: Path
+             folder, manifest = map(Path, sys.argv[2:4])
+@@ -1085,10 +1086,12 @@ class Launcher:
+         """Exercise the chosen external COLMAP through the packaged worker."""
+         if self.colmap_path is not None:
+             flag: str = "--test-gpu" if gpu else "--test-colmap"
+-            self.launch(
+-                [flag, str(self.colmap_path), self.job_dir.get()],
+-                "Testing GPU" if gpu else "Testing COLMAP",
+-            )
++            args: list[str] = [flag, str(self.colmap_path), self.job_dir.get()]
++            if gpu and self.photos:
++                # Also extract one real photo at the native size used by refinement.
++                checked: list[int] = self.checked_photos()
++                args.append(str(self.photos[checked[0] if checked else 0]))
++            self.launch(args, "Testing GPU" if gpu else "Testing COLMAP")
+ 
+     def export(self) -> None:
+         """Append the exact reviewed drafts to the counting photos' sidecars."""
+diff --git a/tests/test_gpu_evidence.py b/tests/test_gpu_evidence.py
+new file mode 100644
+index 0000000..ed1b42a
+--- /dev/null
++++ b/tests/test_gpu_evidence.py
+@@ -0,0 +1,215 @@
++"""GPU failures are classified from SiftGPU's own log lines and kept as evidence."""
++
++from __future__ import annotations
++
++import json
++import sys
++from pathlib import Path
++from typing import Any
++from unittest.mock import patch
++
++import cv2
++import numpy as np
++import pytest
++
++from auto_ddg_cutline.benchmark import RunReport
++from auto_ddg_cutline.colmap import (
++    Colmap,
++    ColmapError,
++    ComputeDevice,
++    Flags,
++    MatchingCounts,
++    run_on_device,
++)
++from auto_ddg_cutline.colmap_model import Photo
++from auto_ddg_cutline.launcher_workflow import describe_probe, probe_gpu_extraction
++from auto_ddg_cutline.milestone2 import match_cutline_pairs
++
++BIND_TEXTURE: str = "CuTexImage::BindTexture:\tinvalid argument"
++FLAGS: Flags = Flags(
++    "--FeatureExtraction.max_image_size",
++    "--FeatureExtraction.use_gpu",
++    "--FeatureExtraction.num_threads",
++    "--FeatureMatching.use_gpu",
++    (),
++    False,
++    False,
++)
++
++
++def python_engine(folder: Path) -> Colmap:
++    """Use the Python interpreter as a stand-in native executable.
++
++    Args:
++        folder: Folder whose name is used for the attempt label.
++
++    Returns:
++        A runner that streams the child's output like COLMAP.
++    """
++    return Colmap(Path(sys.executable), {"PATH": ""})
++
++
++def test_siftgpu_texture_error_is_gpu_related(tmp_path: Path) -> None:
++    """The texture bind line alone marks a native crash as a GPU failure."""
++    error: ColmapError = ColmapError(
++        "feature_extractor", f"{BIND_TEXTURE}\n", tmp_path / "x.log", 0xC0000409
++    )
++
++    assert error.gpu_related
++    assert error.gpu_evidence == [BIND_TEXTURE]
++
++
++def test_streamed_cuda_errors_are_kept_after_a_clean_exit(tmp_path: Path) -> None:
++    """A zero exit with SiftGPU CUDA errors still records them for the manifest."""
++    attempt: Path = tmp_path / "gpu"
++    attempt.mkdir()
++    engine: Colmap = python_engine(tmp_path)
++    script: str = (
++        f"print({BIND_TEXTURE!r}); print('Processed file [1/1]'); "
++        "print('Elapsed time: 0.1 [minutes]')"
++    )
++
++    engine.run(["-c", script], attempt / "extract.log")
++
++    assert engine.gpu_evidence == [
++        {
++            "command": "-c",
++            "attempt": "gpu",
++            "log_path": str(attempt / "extract.log"),
++            "returncode": 0,
++            "lines": [BIND_TEXTURE],
++        }
++    ]
++
++
++def test_streamed_cuda_error_before_a_crash_raises_with_evidence(
++    tmp_path: Path,
++) -> None:
++    """The error carries the streamed line even when it left the output tail."""
++    engine: Colmap = python_engine(tmp_path)
++    script: str = (
++        f"import sys; print({BIND_TEXTURE!r}); "
++        "[print('filler', i) for i in range(150)]; sys.exit(3)"
++    )
++
++    with pytest.raises(ColmapError) as failure:
++        engine.run(["-c", script], tmp_path / "extract.log")
++
++    assert failure.value.gpu_related
++    assert BIND_TEXTURE in failure.value.gpu_evidence
++
++
++def test_auto_retries_on_cpu_after_a_siftgpu_crash() -> None:
++    """Auto mode falls back when the only clue is SiftGPU's texture error."""
++    crash: ColmapError = ColmapError(
++        "feature_extractor", BIND_TEXTURE, Path("extract.log"), 0xC0000409
++    )
++    devices: list[ComputeDevice] = []
++
++    def attempt(device: ComputeDevice) -> str:
++        """Fail on the GPU and succeed on the CPU."""
++        devices.append(device)
++        if device == "gpu":
++            raise crash
++        return "matched"
++
++    assert run_on_device("auto", attempt)[:2] == ("matched", "cpu")
++    assert devices == ["gpu", "cpu"]
++    with pytest.raises(ColmapError):
++        run_on_device("gpu", attempt)
++
++
++def test_auto_retries_when_gpu_leaves_photos_without_features(
++    tmp_path: Path,
++) -> None:
++    """Zero-feature photos plus CUDA errors trigger the CPU retry in auto mode."""
++    photos: dict[str, Photo] = {
++        f"{index:06}.png": Photo(
++            tmp_path / f"IMG_{index}.JPG", 400, 300, f"{index:06}.png", "x"
++        )
++        for index in (1, 2, 3)
++    }
++    engine: Colmap = Colmap(tmp_path / "colmap", {})
++    manifest: dict[str, Any] = {"status": "running"}
++    report: RunReport = RunReport(tmp_path / "run.json", manifest, False)
++    points: np.ndarray = np.arange(40, dtype=np.float64).reshape(20, 2)
++    names: list[str] = [photo.path.name for photo in photos.values()]
++
++    def extract(engine_: Colmap, flags: Flags, job: Path, device: str, *_: Any) -> Path:
++        """Record a SiftGPU error only on the GPU attempt."""
++        if device == "gpu":
++            engine_.gpu_evidence.append({"lines": [BIND_TEXTURE]})
++        return job / device / "database.db"
++
++    def counts(database: Path, _: dict[str, Photo]) -> MatchingCounts:
++        """Leave the last photo empty on the GPU."""
++        empty: bool = database.parent.name == "gpu"
++        found: dict[str, int] = {
++            name: 0 if empty and name == names[-1] else 900 for name in names
++        }
++        return {"keypoints": found, "descriptors": found, "raw_matched_pairs": 2}
++
++    with (
++        patch("auto_ddg_cutline.milestone2.extract_and_match", side_effect=extract),
++        patch(
++            "auto_ddg_cutline.milestone2.ordered_matches",
++            return_value={(0, 1): (points, points)},
++        ),
++        patch("auto_ddg_cutline.milestone2.matching_counts", side_effect=counts),
++        patch(
++            "auto_ddg_cutline.milestone2.verified_pairs",
++            return_value=[{"images": names[:2], "inliers": 20}],
++        ),
++    ):
++        match_cutline_pairs(engine, FLAGS, tmp_path, "auto", photos, 1, report)
++    report.finish()
++
++    attempts: list[dict[str, Any]] = manifest["matching_attempts"]
++    assert [item["device"] for item in attempts] == ["gpu", "cpu"]
++    assert attempts[0]["photos_without_descriptors"] == ["IMG_3.JPG"]
++    assert attempts[0]["gpu_evidence"] == [{"lines": [BIND_TEXTURE]}]
++    assert attempts[1]["photos_without_descriptors"] == []
++    assert "CUDA errors" in manifest["gpu_fallback"]
++    assert manifest["feature_extraction"]["gpu_first_octave_long_edge"] is None
++
++
++def test_gpu_probe_extracts_a_real_photo_at_native_size(tmp_path: Path) -> None:
++    """The probe reports the native edge, SiftGPU's doubled edge and features."""
++    photo: Path = tmp_path / "IMG_1.png"
++    assert cv2.imwrite(str(photo), np.full((300, 400, 3), 90, dtype=np.uint8))
++    engine: Colmap = Colmap(tmp_path / "colmap", {})
++    job: Path = tmp_path / "probe"
++    job.mkdir()
++
++    def counts(_: Path, staged: dict[str, Photo]) -> MatchingCounts:
++        """Report features for the staged photo."""
++        found: dict[str, int] = {item.path.name: 812 for item in staged.values()}
++        return {"keypoints": found, "descriptors": found, "raw_matched_pairs": 0}
++
++    with (
++        patch("auto_ddg_cutline.launcher_workflow.find_colmap", return_value=engine),
++        patch(
++            "auto_ddg_cutline.launcher_workflow.inspect_flags",
++            return_value=("COLMAP 4.0", FLAGS),
++        ),
++        patch(
++            "auto_ddg_cutline.launcher_workflow.extract_and_match",
++            return_value=job / "gpu" / "database.db",
++        ) as extract,
++        patch("auto_ddg_cutline.launcher_workflow.matching_counts", side_effect=counts),
++    ):
++        manifest: dict[str, Any] = probe_gpu_extraction("colmap", job, photo)
++        assert extract.call_args.args[3] == "gpu"
++        assert "GPU probe passed on IMG_1.png" in describe_probe(manifest)
++
++        engine.gpu_evidence.append({"lines": [BIND_TEXTURE]})
++        retry: Path = tmp_path / "retry"
++        retry.mkdir()
++        with pytest.raises(ValueError, match="gpu_evidence"):
++            probe_gpu_extraction("colmap", retry, photo)
++
++    assert manifest["extraction_long_edge"] == 400
++    assert manifest["gpu_first_octave_long_edge"] == 800
++    assert manifest["descriptors"] == 812 and manifest["status"] == "complete"
++    saved: dict[str, Any] = json.loads((retry / "run.json").read_bytes())
++    assert saved["status"] == "failure"
+-- 
+2.43.0
+

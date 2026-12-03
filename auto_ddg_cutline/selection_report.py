@@ -560,8 +560,27 @@ def write_selection_report(
         body.append(
             f'<p>Used {summary["protected_group_polygons"]} protected DDG polygons. '
             f'Rerouted {summary["group_rerouted_handoffs"]} handoffs. '
-            "Magenta outlines mark groups drawn in that photo. Check the matching birds and count side in both photos.</p>"
+            f'Carried {summary.get("protected_group_transfers", 0)} groups into '
+            "overlapping checked photos. "
+            "Magenta outlines mark groups drawn in that photo or carried over from "
+            "an overlapping checked photo. Check the matching birds and count side in both photos.</p>"
         )
+        unsupported: list[dict[str, Any]] = [
+            item
+            for item in plan.get("protected_group_transfers", [])
+            if item["status"] == "unsupported"
+        ]
+        if unsupported:
+            listed: str = "".join(
+                f"<li>{escape(item['source_photo'])} group {item['polygon'] + 1} in "
+                f"{escape(item['target_photo'])}: {escape(item['reason'])}</li>"
+                for item in unsupported
+            )
+            body.append(
+                '<p class="card warning">These groups could not be located reliably in '
+                "another checked photo, so cutlines in that photo were not kept away "
+                f"from them. Draw the group there too, or check those lines.</p><ul>{listed}</ul>"
+            )
     routes: dict[str, Any] | None = plan.get("refinement_routes")
     if routes is not None:
         body.append(

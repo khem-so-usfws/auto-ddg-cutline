@@ -257,15 +257,20 @@ def run_worker() -> int:
             flag: str
             path: str
             folder: str
-            flag, path, folder = sys.argv[1:]
+            flag, path, folder = sys.argv[1:4]
             jobs: Path = Path(folder)
             jobs.mkdir(parents=True, exist_ok=True)
             job: Path = Path(tempfile.mkdtemp(prefix="colmap-check-", dir=jobs))
-            return test_installation(path, job, gpu=flag == "--test-gpu")
+            photo: Path | None = Path(sys.argv[4]) if sys.argv[4:5] else None
+            return test_installation(path, job, gpu=flag == "--test-gpu", photo=photo)
         if sys.argv[1:2] == ["--export-review"]:
             manifest: Path
-            folder, manifest = map(Path, sys.argv[2:])
-            return export_review(folder, manifest)
+            folder, manifest = map(Path, sys.argv[2:4])
+            return export_review(
+                folder,
+                manifest,
+                replace_unedited_drafts="--replace-unedited-drafts" in sys.argv[4:],
+            )
         if sys.argv[1:2] == ["--confirm-tier2"]:
             folder_arg: str
             plan_arg: str
@@ -375,6 +380,7 @@ class Launcher:
         self.threads: tk.StringVar = tk.StringVar(value="1")
         self.advanced: tk.BooleanVar = tk.BooleanVar(value=False)
         self.protect_groups: tk.BooleanVar = tk.BooleanVar(value=False)
+        self.replace_drafts: tk.BooleanVar = tk.BooleanVar(value=False)
 
         bundle: Path | None = (
             Path(sys.executable).resolve().parent
@@ -484,6 +490,12 @@ class Launcher:
         )
         self.protection_option.grid(row=10, column=0, sticky="w", pady=(5, 0))
         self.editors.append(self.protection_option)
+        self.replace_option: ttk.Checkbutton = ttk.Checkbutton(
+            outer,
+            text="Replace unedited initial drafts when exporting refined cutlines",
+            variable=self.replace_drafts,
+        )
+        self.replace_option.grid(row=11, column=0, sticky="w", pady=(2, 0))
         self.update_controls()
 
     def file_row(
@@ -986,6 +998,9 @@ class Launcher:
         self.export_refined.configure(
             state="normal" if self.can_export_refined and not running else "disabled"
         )
+        self.replace_option.configure(
+            state="normal" if self.can_export_refined and not running else "disabled"
+        )
         self.export_button.configure(
             state=(
                 "normal"
@@ -1071,10 +1086,12 @@ class Launcher:
         """Exercise the chosen external COLMAP through the packaged worker."""
         if self.colmap_path is not None:
             flag: str = "--test-gpu" if gpu else "--test-colmap"
-            self.launch(
-                [flag, str(self.colmap_path), self.job_dir.get()],
-                "Testing GPU" if gpu else "Testing COLMAP",
-            )
+            args: list[str] = [flag, str(self.colmap_path), self.job_dir.get()]
+            if gpu and self.photos:
+                # Also extract one real photo at the native size used by refinement.
+                checked: list[int] = self.checked_photos()
+                args.append(str(self.photos[checked[0] if checked else 0]))
+            self.launch(args, "Testing GPU" if gpu else "Testing COLMAP")
 
     def export(self) -> None:
         """Append the exact reviewed drafts to the counting photos' sidecars."""
@@ -1141,7 +1158,11 @@ class Launcher:
             args.append("--verbose")
         if self.profile.get():
             args.append("--profile-resources")
-        self.launch(args, "Refining cutlines")
+        if self.launch(args, "Refining cutlines"):
+            # A failed or cancelled run must not leave the previous one exportable.
+            self.refined_review = None
+            self.can_export_refined = False
+            self.update_controls()
 
     def export_refinement(self) -> None:
         """Append refined drafts to the selected DDG photo folder."""
@@ -1155,14 +1176,14 @@ class Launcher:
         if not target:
             return
         destination: Path = Path(target).resolve()
-        self.launch(
-            [
-                "--export-review",
-                str(destination),
-                str(self.refined_review.with_name("run.json")),
-            ],
-            "Exporting drafts",
-        )
+        args: list[str] = [
+            "--export-review",
+            str(destination),
+            str(self.refined_review.with_name("run.json")),
+        ]
+        if self.replace_drafts.get():
+            args.append("--replace-unedited-drafts")
+        self.launch(args, "Exporting drafts")
 
     def launch(self, args: list[str], operation: str) -> bool:
         """Start a worker and display its output without blocking the window."""

@@ -30,6 +30,7 @@ from .colmap import (
     extract_and_match,
     extraction_batches,
     find_colmap,
+    indexed_matches,
     inspect_flags,
     map_matches,
     matching_counts,
@@ -48,6 +49,7 @@ from .geometry import (
     Frame,
     Seam,
 )
+from .group_transfer import GroupTransfer, transfer_groups
 from .local_sfm import run_local_sfm
 from .match_cache import MatchAssets, copy_database, load_matches
 from .paired import (
@@ -196,6 +198,7 @@ def match_cutline_pairs(
         """Run matching in a device-specific database and summarize its results."""
         start: float = perf_counter()
         first_command: int = len(engine.commands)
+        first_evidence: int = len(engine.gpu_evidence)
         record: dict[str, Any] = {"device": selected_device, "status": "running"}
         attempts.append(record)
         manifest["device_used"] = selected_device
@@ -217,6 +220,9 @@ def match_cutline_pairs(
             raise
         finally:
             record["elapsed_seconds"] = round(perf_counter() - start, 3)
+            evidence: list[dict[str, Any]] = engine.gpu_evidence[first_evidence:]
+            if evidence:
+                record["gpu_evidence"] = evidence
         usable: int = sum(
             len(points) >= MIN_CUTLINE_MATCHES for points, _ in candidates.values()
         )
@@ -235,6 +241,10 @@ def match_cutline_pairs(
                     cpu_threads if selected_device == "cpu" else None
                 ),
                 "effective_feature_max_edge": max(batches),
+                # COLMAP's default SIFT first_octave of -1 doubles the image in SiftGPU.
+                "gpu_first_octave_long_edge": (
+                    2 * max(batches) if selected_device == "gpu" else None
+                ),
                 "feature_pixel_percent": engine.feature_pixel_percent,
                 "extraction_batches": [
                     {"max_long_edge": edge, "staged_images": names}
@@ -251,13 +261,22 @@ def match_cutline_pairs(
             usable_cutline_pairs=usable,
             **counts,
         )
-        extracted: int = sum(count > 0 for count in counts["descriptors"].values())
+        missing: list[str] = [
+            name for name, count in counts["descriptors"].items() if not count
+        ]
+        record["photos_without_descriptors"] = missing
         print(
-            f"COLMAP {selected_device}: descriptors in {extracted}/{len(photos)} photos, "
+            f"COLMAP {selected_device}: descriptors in {len(photos) - len(missing)}/{len(photos)} photos, "
             f"{counts['raw_matched_pairs']} raw matched pairs, {len(verified)} verified pairs, "
             f"{usable} usable handoff pairs.",
             flush=True,
         )
+        if missing:
+            print(
+                f"No features in {len(missing)} photo(s): {', '.join(missing[:5])}"
+                f"{' …' if len(missing) > 5 else ''}. See run.json.",
+                flush=True,
+            )
         return candidates, assets
 
     def remember_fallback(reason: str) -> None:
@@ -278,9 +297,16 @@ def match_cutline_pairs(
             for pair in attempts[-1]["verified_pairs"]
         )
     )
-    if device == "auto" and used == "gpu" and not usable:
+    # SiftGPU can report CUDA errors and still exit 0, leaving some photos empty.
+    partial: bool = bool(
+        attempts[-1]["photos_without_descriptors"] and attempts[-1].get("gpu_evidence")
+    )
+    if device == "auto" and used == "gpu" and (not usable or partial):
         message: str = (
-            "GPU matching yielded zero usable verified pairs for this mode. Retrying on CPU."
+            "GPU extraction reported CUDA errors and left photos without features. "
+            "Retrying on CPU."
+            if partial
+            else "GPU matching yielded zero usable verified pairs for this mode. Retrying on CPU."
         )
         remember_fallback(message)
         print(message, flush=True)
@@ -573,6 +599,7 @@ def run_colmap(
                 engine.feature_pixel_percent = feature_pixel_percent
                 manifest["commands"] = engine.commands
                 manifest["command_timings"] = engine.command_timings
+                manifest["gpu_evidence"] = engine.gpu_evidence
                 version: str
                 version, flags = inspect_flags(engine, job)
                 manifest["colmap_version"] = version
@@ -676,6 +703,24 @@ def run_colmap(
                         else frame
                     )
                     report.update("selection frames read", done, len(ordered))
+                transfers: list[GroupTransfer] = []
+                if protected_groups:
+                    owners: list[int] = [
+                        index
+                        for index, frame in enumerate(frames)
+                        if frame.protected_polygons
+                    ]
+                    group_matches: dict[IndexPair, PointPair] = indexed_matches(
+                        assets.database,
+                        ordered,
+                        [
+                            (owner, other)
+                            for owner in owners
+                            for other in range(len(ordered))
+                            if other != owner
+                        ],
+                    )
+                    frames, transfers = transfer_groups(frames, group_matches)
             plan: dict[str, Any] = build_selection_plan(
                 assets.database,
                 ordered,
@@ -732,8 +777,17 @@ def run_colmap(
                 manifest["draft_color_edge_weight"] = DRAFT_COLOR_EDGE_WEIGHT
             if protected_groups:
                 plan["protected_groups"] = protected_groups
+                plan["protected_group_transfers"] = [
+                    transfer.describe(frames) for transfer in transfers
+                ]
                 plan["summary"].update(
                     protected_group_polygons=sum(map(len, protected_groups.values())),
+                    protected_group_transfers=sum(
+                        transfer.status == "transferred" for transfer in transfers
+                    ),
+                    unsupported_group_transfers=sum(
+                        transfer.status == "unsupported" for transfer in transfers
+                    ),
                     group_rerouted_handoffs=sum(
                         pair["handoff"].get("group_rerouted", False)
                         for pair in approved.values()
@@ -802,6 +856,7 @@ def run_colmap(
                     or summary["cross_links_needing_review"]
                     or plan.get("compact_selection", {}).get("unrepresented_sections")
                     or summary.get("unlinked_added_photos")
+                    or summary.get("unsupported_group_transfers")
                 )
                 else "complete"
             )
@@ -956,6 +1011,8 @@ def run_colmap(
                 "returncode": error.returncode,
                 "exit_status": error.exit_status,
                 "log_path": str(error.log),
+                "gpu_related": error.gpu_related,
+                "gpu_evidence": error.gpu_evidence,
             }
         raise ValueError(f"{error}\nRun manifest: {job / 'run.json'}") from error
     finally:

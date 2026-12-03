@@ -34,6 +34,7 @@ class Frame:
     descriptors: Descriptors | None
     protected_polygons: tuple[Coordinates, ...] = ()
     draft_color_source: Path | None = None
+    protected_margins: tuple[float, ...] = ()
 
     @cached_property
     def protected_mask(self) -> Pixels | None:
@@ -41,16 +42,28 @@ class Frame:
         if not self.protected_polygons:
             return None
         scale: Coordinates = self.scale
-        mask: Pixels = np.zeros_like(self.gray)
-        for polygon in self.protected_polygons:
-            pixels: Coordinates = (polygon + 0.5) * scale - 0.5
-            vertices: NDArray[np.int32] = np.rint(pixels * 16).astype(np.int32)
-            cv2.fillPoly(mask, [vertices], 1, shift=4)
-        radius: int = max(1, int(np.ceil(GROUP_CLEARANCE_PX * scale.max())))
-        kernel: Pixels = cv2.getStructuringElement(
-            cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1)
+        margins: tuple[float, ...] = self.protected_margins or (0.0,) * len(
+            self.protected_polygons
         )
-        return cv2.dilate(mask, kernel)
+        # Transferred outlines carry extra clearance for their alignment error.
+        radii: dict[int, list[Coordinates]] = {}
+        for polygon, margin in zip(self.protected_polygons, margins, strict=True):
+            radius: int = max(
+                1, int(np.ceil((GROUP_CLEARANCE_PX + margin) * scale.max()))
+            )
+            radii.setdefault(radius, []).append(polygon)
+        mask: Pixels = np.zeros_like(self.gray)
+        for radius, polygons in radii.items():
+            layer: Pixels = np.zeros_like(self.gray)
+            for polygon in polygons:
+                pixels: Coordinates = (polygon + 0.5) * scale - 0.5
+                vertices: NDArray[np.int32] = np.rint(pixels * 16).astype(np.int32)
+                cv2.fillPoly(layer, [vertices], 1, shift=4)
+            kernel: Pixels = cv2.getStructuringElement(
+                cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1)
+            )
+            mask |= cv2.dilate(layer, kernel)
+        return mask
 
     @property
     def scale(self) -> Coordinates:

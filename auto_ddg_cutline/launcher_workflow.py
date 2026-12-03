@@ -13,8 +13,18 @@ import cv2
 import numpy as np
 from numpy.typing import NDArray
 
-from .benchmark import replace_manifest
-from .colmap import Colmap, Device, Flags, find_colmap, inspect_flags
+from .benchmark import ResourceSampler, RunReport, replace_manifest
+from .colmap import (
+    Colmap,
+    ColmapError,
+    Device,
+    Flags,
+    extract_and_match,
+    find_colmap,
+    inspect_flags,
+    matching_counts,
+    stage_photos,
+)
 from .colmap_model import Photo
 from .geometry import MIN_CUTLINE_MATCHES, Coordinates
 from .milestone2 import run_colmap
@@ -267,7 +277,15 @@ def read_protected_polygons(photo: Photo) -> list[list[list[float]]]:
             continue
         if shape.get("shape_type") != "polygon":
             raise ValueError(f"{photo.path.name}: protect_group must label a polygon.")
-        points: Coordinates = source_points(shape.get("points"), photo, 3)
+        points: Coordinates = np.asarray(shape.get("points"), dtype=np.float64)
+        if points.ndim != 2 or points.shape[1:] != (2,) or len(points) < 3:
+            raise ValueError(
+                f"{photo.path.name}: protect_group needs at least three points."
+            )
+        if not np.isfinite(points).all():
+            raise ValueError(f"{photo.path.name}: protect_group has invalid points.")
+        # A loose outline may be dragged to or past the photo edge in DDG.
+        points = np.clip(points, 0, [photo.width - 1, photo.height - 1])
         if not simple_polygon(points):
             raise ValueError(
                 f"{photo.path.name}: protect_group must be a simple polygon."
@@ -466,13 +484,121 @@ def sample_photos(folder: Path) -> list[Path]:
     return photos
 
 
-def test_installation(path: str, job: Path, *, gpu: bool) -> int:
+def probe_gpu_extraction(
+    path: str, job: Path, photo: Path, max_edge: int | None = None
+) -> dict[str, Any]:
+    """Extract one real survey photo on the GPU at the size a run would use.
+
+    Args:
+        path: Path to the COLMAP launcher or executable.
+        job: Empty directory for the probe's staged image, logs and manifest.
+        photo: Survey photo to extract.
+        max_edge: Extraction long edge, or None for the photo's native edge.
+
+    Returns:
+        The probe manifest, also saved as run.json in `job`.
+
+    Raises:
+        ValueError: If extraction fails or reports CUDA errors.
+    """
+    manifest: dict[str, Any] = {
+        "output": "gpu-probe",
+        "status": "running",
+        "photo": photo.name,
+        "device_requested": "gpu",
+    }
+    report: RunReport = RunReport(job / "run.json", manifest, False)
+    sampler: ResourceSampler = ResourceSampler(True)
+    print(f"{MANIFEST_PREFIX}{report.path}", flush=True)
+    engine: Colmap = find_colmap(path)
+    engine.report = report
+    engine.feature_max_edge = max_edge
+    manifest["commands"] = engine.commands
+    manifest["command_timings"] = engine.command_timings
+    manifest["gpu_evidence"] = engine.gpu_evidence
+    try:
+        with report.phase("setup"):
+            version: str
+            flags: Flags
+            version, flags = inspect_flags(engine, job)
+            manifest["colmap_version"] = version
+        with report.phase("staging"):
+            staged: dict[str, Photo] = stage_photos([photo], job / "images")
+        source: Photo = next(iter(staged.values()))
+        edge: int = min(
+            max(source.width, source.height),
+            max_edge or max(source.width, source.height),
+        )
+        manifest.update(
+            extraction_long_edge=edge,
+            gpu_first_octave_long_edge=2 * edge,
+            photo_size=[source.width, source.height],
+        )
+        database: Path = extract_and_match(engine, flags, job, "gpu", staged, 1)
+        descriptors: int = matching_counts(database, staged)["descriptors"][photo.name]
+        manifest["descriptors"] = descriptors
+        if not descriptors or engine.gpu_evidence:
+            raise ValueError(
+                "GPU extraction did not complete cleanly. See gpu_evidence in run.json."
+            )
+        manifest["status"] = "complete"
+    except (ColmapError, ValueError, OSError) as error:
+        manifest.update(status="failure", error=str(error))
+        if isinstance(error, ColmapError):
+            manifest["failure"] = {
+                "subcommand": error.command,
+                "exit_status": error.exit_status,
+                "log_path": str(error.log),
+                "gpu_related": error.gpu_related,
+                "gpu_evidence": error.gpu_evidence,
+            }
+        raise
+    finally:
+        manifest["resources"] = sampler.close()
+        report.finish()
+    return manifest
+
+
+def describe_probe(manifest: dict[str, Any]) -> str:
+    """Summarize a GPU probe in one line for the launcher output.
+
+    Args:
+        manifest: The probe manifest from `probe_gpu_extraction`.
+
+    Returns:
+        Photo, extraction size, feature count, time and peak GPU memory.
+    """
+    seconds: float = sum(
+        stage["elapsed_seconds"]
+        for stage in manifest.get("stage_timings", [])
+        if stage["stage"] == "feature_extraction"
+    )
+    peaks: dict[str, int] | None = manifest.get("resources", {}).get(
+        "sampled_peak_gpu_device_memory_bytes"
+    )
+    memory: str = (
+        f"{max(peaks.values()) / 1024**3:.2f} GB peak GPU memory"
+        if peaks
+        else "GPU memory not sampled"
+    )
+    return (
+        f"GPU probe passed on {manifest['photo']}: long edge "
+        f"{manifest['extraction_long_edge']} px (SiftGPU first octave about "
+        f"{manifest['gpu_first_octave_long_edge']} px), {manifest['descriptors']} "
+        f"features in {seconds:.1f}s, {memory}."
+    )
+
+
+def test_installation(
+    path: str, job: Path, *, gpu: bool, photo: Path | None = None
+) -> int:
     """Check the chosen COLMAP installation in the launcher worker.
 
     Args:
         path: Path to the COLMAP launcher or executable.
         job: Directory for the probe and its logs.
         gpu: Whether to run a GPU match on a synthetic overlapping pair.
+        photo: Optional survey photo to extract on the GPU at native size.
 
     Returns:
         The worker exit status.
@@ -506,6 +632,11 @@ def test_installation(path: str, job: Path, *, gpu: bool) -> int:
             "The GPU test produced no usable verified overlap. See the run logs."
         )
     print("GPU test passed. Both photos produced features and a verified overlap.")
+    if photo is not None:
+        # The synthetic pair is tiny. Refinement extracts survey photos at native size.
+        probe: Path = job / "native-probe"
+        probe.mkdir()
+        print(describe_probe(probe_gpu_extraction(path, probe, photo)), flush=True)
     return 0
 
 
@@ -526,8 +657,24 @@ def source_points(raw: Any, photo: Photo, count: int) -> Coordinates:
     return points
 
 
-def export_review(folder: Path, manifest_path: Path) -> int:
-    """Export the saved cutlines and keep sides without rematching."""
+def export_review(
+    folder: Path, manifest_path: Path, *, replace_unedited_drafts: bool = False
+) -> int:
+    """Export the saved cutlines and keep sides without rematching.
+
+    Args:
+        folder: DDG photo folder whose sidecars receive the cutlines.
+        manifest_path: The analysis or refinement run manifest.
+        replace_unedited_drafts: Replace initial drafts that DDG still holds
+            exactly as exported. Edited lines are never replaced.
+
+    Returns:
+        Zero after the sidecars are written or already current.
+
+    Raises:
+        ValueError: If the inputs changed, or if existing cutlines differ from
+            this export and cannot be replaced safely. Nothing is written then.
+    """
     manifest: dict[str, Any] = read_json(manifest_path)
     plan: dict[str, Any] = read_json(manifest_path.with_name("selection-plan.json"))
     if (
@@ -538,6 +685,13 @@ def export_review(folder: Path, manifest_path: Path) -> int:
         raise ValueError("Analyze the photos before exporting the reviewed cutlines.")
 
     candidates: dict[IndexPair, dict[str, Any]] = review_handoffs(plan)
+    # A refinement records the initial draft it replaces for each pair.
+    initial_views: dict[IndexPair, list[dict[str, Any]]] = {
+        tuple(entry["photos"]): entry["initial_handoff"]["views"]
+        for entry in plan.get("overlap_pairs", [])
+        if "initial_handoff" in entry
+    }
+    refined: bool = bool(plan.get("refinement"))
     photos: dict[int, Photo] = {}
     pairs: list[PairedEdit] = []
     counting: set[int] = set(plan["counting_set"])
@@ -564,9 +718,21 @@ def export_review(folder: Path, manifest_path: Path) -> int:
                     point, view["keep_direction"], cast(Literal["left", "right"], keep)
                 )
             )
+        initial: tuple[Coordinates, Coordinates] | None = None
+        prior: list[dict[str, Any]] | None = initial_views.get(tuple(key))
+        if prior is not None:
+            initial = (
+                source_points(prior[0]["line"], views[0], 2),
+                source_points(prior[1]["line"], views[1], 2),
+            )
         pairs.append(
             PairedEdit(
-                (views[0], views[1]), (lines[0], lines[1]), True, (sides[0], sides[1])
+                (views[0], views[1]),
+                (lines[0], lines[1]),
+                True,
+                (sides[0], sides[1]),
+                initial,
+                refined,
             )
         )
 
@@ -576,7 +742,9 @@ def export_review(folder: Path, manifest_path: Path) -> int:
         )
     edits: list[SidecarEdit]
     messages: list[str]
-    edits, messages = plan_paired_edits(pairs)
+    edits, messages = plan_paired_edits(
+        pairs, strict=True, replace_unedited=replace_unedited_drafts
+    )
     write_edits(folder, edits)
     for message in messages:
         print(message)

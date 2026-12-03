@@ -19,6 +19,22 @@ from .geometry import Coordinates, Frame, Seam
 from .paired import CountSide, PhotoPair
 
 JsonObject: TypeAlias = dict[str, Any]
+REFINED_FLAG: str = "auto_ddg_refined"
+
+
+class StaleCutlineError(ValueError):
+    """Existing cutlines differ from the export, so nothing was written."""
+
+    def __init__(self, pairs: list[str]) -> None:
+        """List each pair whose sidecar geometry would otherwise be kept silently."""
+        self.pairs: list[str] = pairs
+        listed: str = "\n".join(f"  {pair}" for pair in pairs)
+        super().__init__(
+            f"{len(pairs)} cutline pair(s) already in the DDG annotation files differ "
+            f"from this export. Nothing was written.\n{listed}\n"
+            "Export into a photos-only copy, delete the old cutlines in DDG, or "
+            "choose to replace unedited initial drafts."
+        )
 
 
 @dataclass
@@ -115,7 +131,12 @@ def paired_image_flag(first: Path, second: Path) -> str:
 
 
 def as_shape(
-    points: Coordinates, marker: str, other: Frame | Photo, draft: bool
+    points: Coordinates,
+    marker: str,
+    other: Frame | Photo,
+    draft: bool,
+    *,
+    refined: bool = False,
 ) -> JsonObject:
     """Create an editable cutline shape using source pixel coordinates.
 
@@ -124,18 +145,42 @@ def as_shape(
         marker: Pair identifier retained when DDG edits the shape.
         other: Image on the other side of the handoff.
         draft: Whether registration or ownership needs extra review.
+        refined: Whether the line comes from a full-resolution refinement.
 
     Returns:
         A LabelMe-compatible shape dictionary.
     """
+    flags: JsonObject = {marker: True, "auto_ddg_draft": draft}
+    if refined:
+        # Let DDG and later exports tell refined lines from initial drafts.
+        flags[REFINED_FLAG] = True
     return {
         "label": "cutline",
         "points": np.round(points, 4).tolist(),
         "group_id": None,
         "description": f"{'Draft cutline' if draft else 'Cutline proposal'} with {other.path.name}",
         "shape_type": "line" if len(points) == 2 else "linestrip",
-        "flags": {marker: True, "auto_ddg_draft": draft},
+        "flags": flags,
     }
+
+
+def unedited_draft(shape: JsonObject, marker: str, line: Coordinates) -> bool:
+    """Check that a sidecar shape is still exactly the initial exported draft.
+
+    Args:
+        shape: Existing shape carrying the pair marker.
+        marker: Pair identifier written with the initial draft.
+        line: The initial draft's line in this image, in source pixels.
+
+    Returns:
+        Whether the label, flags and points are unchanged since export.
+    """
+    # Any analyst change in DDG (moved vertex, relabel, flag edit) disqualifies it.
+    return (
+        shape.get("label") == "cutline"
+        and shape.get("flags") == {marker: True, "auto_ddg_draft": True}
+        and shape.get("points") == np.round(line, 4).tolist()
+    )
 
 
 def marked_shape(sidecar: Sidecar, marker: str) -> JsonObject | None:
@@ -186,13 +231,35 @@ class PairedEdit:
     lines: tuple[Coordinates, Coordinates]
     draft: bool
     sides: tuple[CountSide, CountSide] | None
+    initial: tuple[Coordinates, Coordinates] | None = None
+    refined: bool = False
 
 
-def plan_paired_edits(pairs: list[PairedEdit]) -> tuple[list[SidecarEdit], list[str]]:
-    """Append missing pairs and preserve annotations already on disk."""
+def plan_paired_edits(
+    pairs: list[PairedEdit],
+    *,
+    strict: bool = False,
+    replace_unedited: bool = False,
+) -> tuple[list[SidecarEdit], list[str]]:
+    """Append missing pairs and preserve annotations already on disk.
+
+    Args:
+        pairs: Paired lines to export, with optional initial draft geometry.
+        strict: Refuse the whole export if an existing pair differs.
+        replace_unedited: Replace existing halves that still exactly match
+            the initial draft recorded for that pair.
+
+    Returns:
+        Staged document changes and one terminal message per proposal.
+
+    Raises:
+        StaleCutlineError: In strict mode, if any existing pair differs from
+            the export and cannot be replaced safely.
+    """
     documents: dict[Path, Sidecar] = {}
     changed: set[Path] = set()
     messages: list[str] = []
+    stale: list[str] = []
     for pair in pairs:
         first_view: Frame | Photo
         second_view: Frame | Photo
@@ -210,14 +277,11 @@ def plan_paired_edits(pairs: list[PairedEdit]) -> tuple[list[SidecarEdit], list[
         existing_first: JsonObject | None = marked_shape(first, marker)
         existing_second: JsonObject | None = marked_shape(second, marker)
         title: str = f"{first_path.name} / {second_path.name}"
-        if existing_first is not None and existing_second is not None:
-            messages.append(f"  KEEP {title}: pair already present")
-            continue
         first_shape: JsonObject = as_shape(
-            pair.lines[0], marker, second_view, pair.draft
+            pair.lines[0], marker, second_view, pair.draft, refined=pair.refined
         )
         second_shape: JsonObject = as_shape(
-            pair.lines[1], marker, first_view, pair.draft
+            pair.lines[1], marker, first_view, pair.draft, refined=pair.refined
         )
         if pair.sides is not None:
             for shape, side, neighbor in zip(
@@ -232,6 +296,38 @@ def plan_paired_edits(pairs: list[PairedEdit]) -> tuple[list[SidecarEdit], list[
                     "keep_side": side.side,
                 }
                 shape["description"] += f". Suggested count side: {side.direction}."
+        if existing_first is not None and existing_second is not None:
+            if (
+                existing_first.get("points") == first_shape["points"]
+                and existing_second.get("points") == second_shape["points"]
+            ):
+                messages.append(f"  KEEP {title}: pair already present")
+                continue
+            if (
+                replace_unedited
+                and pair.initial is not None
+                and unedited_draft(existing_first, marker, pair.initial[0])
+                and unedited_draft(existing_second, marker, pair.initial[1])
+            ):
+                for photo_path, sidecar, old, new in (
+                    (first_path, first, existing_first, first_shape),
+                    (second_path, second, existing_second, second_shape),
+                ):
+                    # Replace in place so the shape keeps its position in DDG.
+                    position: int = next(
+                        index
+                        for index, shape in enumerate(sidecar.shapes)
+                        if shape is old
+                    )
+                    sidecar.shapes[position] = new
+                    changed.add(photo_path)
+                messages.append(f"  REPLACE {title}: unedited initial draft")
+                continue
+            stale.append(title)
+            messages.append(
+                f"  KEEP {title}: pair already present but differs, not replaced"
+            )
+            continue
         if existing_first is not None or existing_second is not None:
             existing: JsonObject = (
                 existing_first if existing_first is not None else existing_second
@@ -240,6 +336,7 @@ def plan_paired_edits(pairs: list[PairedEdit]) -> tuple[list[SidecarEdit], list[
                 first_shape if existing_first is not None else second_shape
             )
             if existing.get("points") != expected["points"]:
+                stale.append(title)
                 messages.append(
                     f"  REVIEW {title}: existing half was edited or generated with "
                     "different settings. Restore or draw the other half in DDG."
@@ -256,6 +353,8 @@ def plan_paired_edits(pairs: list[PairedEdit]) -> tuple[list[SidecarEdit], list[
             second.shapes.append(second_shape)
             changed.add(second_path)
 
+    if strict and stale:
+        raise StaleCutlineError(stale)
     edits: list[SidecarEdit] = []
     for path, document in documents.items():
         if path in changed:

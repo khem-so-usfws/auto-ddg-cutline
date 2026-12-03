@@ -1,0 +1,544 @@
+From c5a1254ac125371a064262047ad17e18c899c86c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 00:16:44 +0000
+Subject: [PATCH] Carry protect_group polygons into overlapping checked photos
+
+A polygon drawn in one photo only blocked cutlines that touched that
+photo, so a handoff between two other photos could still pass through
+the same birds. Refinement now maps each polygon into every checked
+photo it overlaps, using a homography fitted to verified matches near
+the group and extra clearance equal to the local alignment error. When
+matches near the group are too sparse or inconsistent, the transfer is
+listed as unsupported in the report and the run is marked partial.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01VFsmNjYHptGvudujxCyEZB
+---
+ auto_ddg_cutline/geometry.py         |  31 ++--
+ auto_ddg_cutline/group_transfer.py   | 229 +++++++++++++++++++++++++++
+ auto_ddg_cutline/milestone2.py       |  30 ++++
+ auto_ddg_cutline/paired.py           |   2 +-
+ auto_ddg_cutline/selection_report.py |  21 ++-
+ tests/test_group_transfer.py         | 107 +++++++++++++
+ 6 files changed, 409 insertions(+), 11 deletions(-)
+ create mode 100644 auto_ddg_cutline/group_transfer.py
+ create mode 100644 tests/test_group_transfer.py
+
+diff --git a/auto_ddg_cutline/geometry.py b/auto_ddg_cutline/geometry.py
+index b85c7c1..fdd95b8 100644
+--- a/auto_ddg_cutline/geometry.py
++++ b/auto_ddg_cutline/geometry.py
+@@ -34,6 +34,7 @@ class Frame:
+     descriptors: Descriptors | None
+     protected_polygons: tuple[Coordinates, ...] = ()
+     draft_color_source: Path | None = None
++    protected_margins: tuple[float, ...] = ()
+ 
+     @cached_property
+     def protected_mask(self) -> Pixels | None:
+@@ -41,16 +42,28 @@ class Frame:
+         if not self.protected_polygons:
+             return None
+         scale: Coordinates = self.scale
+-        mask: Pixels = np.zeros_like(self.gray)
+-        for polygon in self.protected_polygons:
+-            pixels: Coordinates = (polygon + 0.5) * scale - 0.5
+-            vertices: NDArray[np.int32] = np.rint(pixels * 16).astype(np.int32)
+-            cv2.fillPoly(mask, [vertices], 1, shift=4)
+-        radius: int = max(1, int(np.ceil(GROUP_CLEARANCE_PX * scale.max())))
+-        kernel: Pixels = cv2.getStructuringElement(
+-            cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1)
++        margins: tuple[float, ...] = self.protected_margins or (0.0,) * len(
++            self.protected_polygons
+         )
+-        return cv2.dilate(mask, kernel)
++        # Transferred outlines carry extra clearance for their alignment error.
++        radii: dict[int, list[Coordinates]] = {}
++        for polygon, margin in zip(self.protected_polygons, margins, strict=True):
++            radius: int = max(
++                1, int(np.ceil((GROUP_CLEARANCE_PX + margin) * scale.max()))
++            )
++            radii.setdefault(radius, []).append(polygon)
++        mask: Pixels = np.zeros_like(self.gray)
++        for radius, polygons in radii.items():
++            layer: Pixels = np.zeros_like(self.gray)
++            for polygon in polygons:
++                pixels: Coordinates = (polygon + 0.5) * scale - 0.5
++                vertices: NDArray[np.int32] = np.rint(pixels * 16).astype(np.int32)
++                cv2.fillPoly(layer, [vertices], 1, shift=4)
++            kernel: Pixels = cv2.getStructuringElement(
++                cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1)
++            )
++            mask |= cv2.dilate(layer, kernel)
++        return mask
+ 
+     @property
+     def scale(self) -> Coordinates:
+diff --git a/auto_ddg_cutline/group_transfer.py b/auto_ddg_cutline/group_transfer.py
+new file mode 100644
+index 0000000..de9b32c
+--- /dev/null
++++ b/auto_ddg_cutline/group_transfer.py
+@@ -0,0 +1,229 @@
++"""Carry DDG protect_group polygons into the other checked photos that show them."""
++
++from __future__ import annotations
++
++from dataclasses import dataclass, replace
++from typing import Any, Literal, TypeAlias
++
++import cv2
++import numpy as np
++from numpy.typing import NDArray
++
++from .geometry import Coordinates, Frame
++from .paired import IndexPair, PointPair
++from .registration import project
++
++TransferStatus: TypeAlias = Literal["transferred", "unsupported"]
++MIN_OVERLAP_MATCHES: int = 12
++MIN_LOCAL_INLIERS: int = 8
++LOCAL_RADIUS_FRACTION: float = 0.10
++MAX_TRANSFER_MARGIN_PX: float = 40.0
++RANSAC_THRESHOLD_PX: float = 3.0
++
++
++@dataclass(frozen=True)
++class GroupTransfer:
++    """One protect_group polygon mapped, or not, from its owner photo to another."""
++
++    source: int
++    target: int
++    polygon: int
++    status: TransferStatus
++    reason: str
++    points: Coordinates | None = None
++    margin: float = 0.0
++    local_matches: int = 0
++
++    def describe(self, frames: list[Frame]) -> dict[str, Any]:
++        """Summarize the transfer for selection-plan.json.
++
++        Args:
++            frames: Checked photos indexed like `source` and `target`.
++
++        Returns:
++            Photo names, polygon number, outcome, and supporting evidence.
++        """
++        entry: dict[str, Any] = {
++            "source_photo": frames[self.source].path.name,
++            "target_photo": frames[self.target].path.name,
++            "polygon": self.polygon,
++            "status": self.status,
++            "reason": self.reason,
++            "local_matches": self.local_matches,
++        }
++        if self.points is not None:
++            entry["margin_px"] = round(self.margin, 2)
++            entry["points"] = np.round(self.points, 2).tolist()
++        return entry
++
++
++def overlaps_image(points: Coordinates, width: int, height: int) -> bool:
++    """Check whether a mapped outline's bounding box reaches into an image.
++
++    Args:
++        points: Outline in the target photo's pixels.
++        width: Target photo width.
++        height: Target photo height.
++
++    Returns:
++        Whether any part of the bounding box lies inside the photo.
++    """
++    low: Coordinates = points.min(axis=0)
++    high: Coordinates = points.max(axis=0)
++    return bool(high[0] >= 0 and high[1] >= 0 and low[0] < width and low[1] < height)
++
++
++def finite_projection(points: Coordinates, matrix: Coordinates) -> Coordinates | None:
++    """Project points only when none crosses the transform's horizon.
++
++    Args:
++        points: Source outline.
++        matrix: Source-to-target perspective transform.
++
++    Returns:
++        The projected outline, or None if it is not finite and in front.
++    """
++    denominators: Coordinates = points @ matrix[2, :2] + matrix[2, 2]
++    if np.min(denominators) * np.max(denominators) <= 0:
++        return None
++    mapped: Coordinates = project(points, matrix)
++    return mapped if np.isfinite(mapped).all() else None
++
++
++def transfer_polygon(
++    polygon: Coordinates,
++    matches: PointPair,
++    source: Frame,
++    target: Frame,
++) -> tuple[TransferStatus, str, Coordinates | None, float, int] | None:
++    """Map one polygon with matches near it, or explain why that is unsafe.
++
++    Args:
++        polygon: Outline in the source photo's native pixels.
++        matches: Verified native matches, source first.
++        source: Photo the analyst drew the polygon in.
++        target: Another checked photo.
++
++    Returns:
++        None when the photos do not overlap near the group, otherwise the
++        status, reason, mapped outline, extra clearance and local match count.
++    """
++    first: Coordinates
++    second: Coordinates
++    first, second = matches
++    if len(first) < MIN_OVERLAP_MATCHES:
++        return None
++    overall: Coordinates | None
++    overall, _ = cv2.findHomography(first, second, cv2.RANSAC, RANSAC_THRESHOLD_PX)
++    if overall is None or not np.isfinite(overall).all():
++        return None
++    rough: Coordinates | None = finite_projection(polygon, overall)
++    if rough is None or not overlaps_image(rough, target.width, target.height):
++        return None
++
++    # Terrain is not planar, so fit the transfer to matches around the group.
++    low: Coordinates = polygon.min(axis=0)
++    high: Coordinates = polygon.max(axis=0)
++    radius: float = max(
++        1.5 * float(np.linalg.norm(high - low)),
++        LOCAL_RADIUS_FRACTION * max(source.width, source.height),
++    )
++    near: NDArray[np.bool_] = np.linalg.norm(first - (low + high) / 2, axis=1) <= radius
++    count: int = int(near.sum())
++    if count < MIN_LOCAL_INLIERS:
++        return (
++            "unsupported",
++            f"only {count} verified matches near the group",
++            None,
++            0.0,
++            count,
++        )
++    local: Coordinates | None
++    inliers: NDArray[np.uint8] | None
++    local, inliers = cv2.findHomography(
++        first[near], second[near], cv2.RANSAC, RANSAC_THRESHOLD_PX
++    )
++    supported: int = 0 if inliers is None else int(inliers.sum())
++    if local is None or supported < MIN_LOCAL_INLIERS:
++        return (
++            "unsupported",
++            f"only {supported} consistent matches near the group",
++            None,
++            0.0,
++            supported,
++        )
++    mapped: Coordinates | None = finite_projection(polygon, local)
++    if mapped is None:
++        return (
++            "unsupported",
++            "the local alignment folds the outline",
++            None,
++            0.0,
++            supported,
++        )
++    kept: NDArray[np.bool_] = inliers.ravel().astype(bool)
++    errors: Coordinates = np.linalg.norm(
++        project(first[near][kept], local) - second[near][kept], axis=1
++    )
++    # Widen the protected area by the alignment error seen near the group.
++    margin: float = float(np.ceil(np.quantile(errors, 0.9)))
++    if margin > MAX_TRANSFER_MARGIN_PX:
++        return (
++            "unsupported",
++            f"alignment near the group differs by {margin:.0f} px",
++            None,
++            margin,
++            supported,
++        )
++    return "transferred", "", mapped, margin, supported
++
++
++def transfer_groups(
++    frames: list[Frame], matches: dict[IndexPair, PointPair]
++) -> tuple[list[Frame], list[GroupTransfer]]:
++    """Add each drawn group to every other checked photo whose view supports it.
++
++    Args:
++        frames: Checked photos; owner frames already carry their polygons.
++        matches: Verified native matches keyed by (owner, other) index pairs,
++            with the owner's points first.
++
++    Returns:
++        Frames with transferred polygons and margins, and every attempted transfer.
++    """
++    transfers: list[GroupTransfer] = []
++    for source, frame in enumerate(frames):
++        for number, polygon in enumerate(frame.protected_polygons):
++            for target, other in enumerate(frames):
++                pair: PointPair | None = matches.get((source, target))
++                if target == source or pair is None:
++                    continue
++                outcome: (
++                    tuple[TransferStatus, str, Coordinates | None, float, int] | None
++                ) = transfer_polygon(polygon, pair, frame, other)
++                if outcome is not None:
++                    transfers.append(GroupTransfer(source, target, number, *outcome))
++    added: dict[int, list[GroupTransfer]] = {}
++    for transfer in transfers:
++        if transfer.status == "transferred":
++            added.setdefault(transfer.target, []).append(transfer)
++    updated: list[Frame] = []
++    for index, frame in enumerate(frames):
++        extra: list[GroupTransfer] = added.get(index, [])
++        if not extra:
++            updated.append(frame)
++            continue
++        margins: tuple[float, ...] = frame.protected_margins or (0.0,) * len(
++            frame.protected_polygons
++        )
++        updated.append(
++            replace(
++                frame,
++                protected_polygons=(
++                    *frame.protected_polygons,
++                    *(item.points for item in extra if item.points is not None),
++                ),
++                protected_margins=(*margins, *(item.margin for item in extra)),
++            )
++        )
++    return updated, transfers
+diff --git a/auto_ddg_cutline/milestone2.py b/auto_ddg_cutline/milestone2.py
+index c7a4716..d529599 100644
+--- a/auto_ddg_cutline/milestone2.py
++++ b/auto_ddg_cutline/milestone2.py
+@@ -30,6 +30,7 @@ from .colmap import (
+     extract_and_match,
+     extraction_batches,
+     find_colmap,
++    indexed_matches,
+     inspect_flags,
+     map_matches,
+     matching_counts,
+@@ -48,6 +49,7 @@ from .geometry import (
+     Frame,
+     Seam,
+ )
++from .group_transfer import GroupTransfer, transfer_groups
+ from .local_sfm import run_local_sfm
+ from .match_cache import MatchAssets, copy_database, load_matches
+ from .paired import (
+@@ -701,6 +703,24 @@ def run_colmap(
+                         else frame
+                     )
+                     report.update("selection frames read", done, len(ordered))
++                transfers: list[GroupTransfer] = []
++                if protected_groups:
++                    owners: list[int] = [
++                        index
++                        for index, frame in enumerate(frames)
++                        if frame.protected_polygons
++                    ]
++                    group_matches: dict[IndexPair, PointPair] = indexed_matches(
++                        assets.database,
++                        ordered,
++                        [
++                            (owner, other)
++                            for owner in owners
++                            for other in range(len(ordered))
++                            if other != owner
++                        ],
++                    )
++                    frames, transfers = transfer_groups(frames, group_matches)
+             plan: dict[str, Any] = build_selection_plan(
+                 assets.database,
+                 ordered,
+@@ -757,8 +777,17 @@ def run_colmap(
+                 manifest["draft_color_edge_weight"] = DRAFT_COLOR_EDGE_WEIGHT
+             if protected_groups:
+                 plan["protected_groups"] = protected_groups
++                plan["protected_group_transfers"] = [
++                    transfer.describe(frames) for transfer in transfers
++                ]
+                 plan["summary"].update(
+                     protected_group_polygons=sum(map(len, protected_groups.values())),
++                    protected_group_transfers=sum(
++                        transfer.status == "transferred" for transfer in transfers
++                    ),
++                    unsupported_group_transfers=sum(
++                        transfer.status == "unsupported" for transfer in transfers
++                    ),
+                     group_rerouted_handoffs=sum(
+                         pair["handoff"].get("group_rerouted", False)
+                         for pair in approved.values()
+@@ -827,6 +856,7 @@ def run_colmap(
+                     or summary["cross_links_needing_review"]
+                     or plan.get("compact_selection", {}).get("unrepresented_sections")
+                     or summary.get("unlinked_added_photos")
++                    or summary.get("unsupported_group_transfers")
+                 )
+                 else "complete"
+             )
+diff --git a/auto_ddg_cutline/paired.py b/auto_ddg_cutline/paired.py
+index 58995b1..74969c5 100644
+--- a/auto_ddg_cutline/paired.py
++++ b/auto_ddg_cutline/paired.py
+@@ -83,7 +83,7 @@ def reduced_frame(frame: Frame, max_edge: int) -> Frame:
+         max(1, round(height * factor)),
+     )
+     gray: Pixels = cv2.resize(frame.gray, size, interpolation=cv2.INTER_AREA)
+-    return replace(frame, gray=gray, protected_polygons=())
++    return replace(frame, gray=gray, protected_polygons=(), protected_margins=())
+ 
+ 
+ def working_points(frame: Frame, points: Coordinates) -> Coordinates:
+diff --git a/auto_ddg_cutline/selection_report.py b/auto_ddg_cutline/selection_report.py
+index 8fbbae4..9b14250 100644
+--- a/auto_ddg_cutline/selection_report.py
++++ b/auto_ddg_cutline/selection_report.py
+@@ -560,8 +560,27 @@ def write_selection_report(
+         body.append(
+             f'<p>Used {summary["protected_group_polygons"]} protected DDG polygons. '
+             f'Rerouted {summary["group_rerouted_handoffs"]} handoffs. '
+-            "Magenta outlines mark groups drawn in that photo. Check the matching birds and count side in both photos.</p>"
++            f'Carried {summary.get("protected_group_transfers", 0)} groups into '
++            "overlapping checked photos. "
++            "Magenta outlines mark groups drawn in that photo or carried over from "
++            "an overlapping checked photo. Check the matching birds and count side in both photos.</p>"
+         )
++        unsupported: list[dict[str, Any]] = [
++            item
++            for item in plan.get("protected_group_transfers", [])
++            if item["status"] == "unsupported"
++        ]
++        if unsupported:
++            listed: str = "".join(
++                f"<li>{escape(item['source_photo'])} group {item['polygon'] + 1} in "
++                f"{escape(item['target_photo'])}: {escape(item['reason'])}</li>"
++                for item in unsupported
++            )
++            body.append(
++                '<p class="card warning">These groups could not be located reliably in '
++                "another checked photo, so cutlines in that photo were not kept away "
++                f"from them. Draw the group there too, or check those lines.</p><ul>{listed}</ul>"
++            )
+     routes: dict[str, Any] | None = plan.get("refinement_routes")
+     if routes is not None:
+         body.append(
+diff --git a/tests/test_group_transfer.py b/tests/test_group_transfer.py
+new file mode 100644
+index 0000000..8618ed4
+--- /dev/null
++++ b/tests/test_group_transfer.py
+@@ -0,0 +1,107 @@
++"""protect_group polygons protect every checked photo that shows the group."""
++
++from __future__ import annotations
++
++from pathlib import Path
++from typing import TypeAlias
++
++import numpy as np
++from numpy.typing import NDArray
++
++from auto_ddg_cutline.geometry import Coordinates, Frame
++from auto_ddg_cutline.group_transfer import (
++    GroupTransfer,
++    TransferStatus,
++    transfer_groups,
++    transfer_polygon,
++)
++from auto_ddg_cutline.paired import IndexPair, PointPair
++
++Outcome: TypeAlias = tuple[TransferStatus, str, Coordinates | None, float, int] | None
++
++SHIFT: Coordinates = np.array([-120.0, 15.0])
++GROUP: Coordinates = np.array([[200.0, 140.0], [240.0, 140.0], [240.0, 190.0]])
++
++
++def frame(name: str, polygons: tuple[Coordinates, ...] = ()) -> Frame:
++    """Build a native-scale 400 x 300 frame.
++
++    Args:
++        name: Photo filename.
++        polygons: Groups drawn in this photo.
++
++    Returns:
++        A frame whose working grid equals its source pixels.
++    """
++    gray: NDArray[np.uint8] = np.zeros((300, 400), dtype=np.uint8)
++    return Frame(Path(name), 400, 300, gray, np.empty((0, 2)), None, polygons)
++
++
++def grid_matches(step: int) -> tuple[Coordinates, Coordinates]:
++    """Spread verified matches over the photo under a known shift.
++
++    Args:
++        step: Grid spacing in pixels.
++
++    Returns:
++        Source points and the same terrain in the other photo.
++    """
++    xs: Coordinates
++    ys: Coordinates
++    xs, ys = np.meshgrid(np.arange(130, 390, step), np.arange(10, 290, step))
++    first: Coordinates = np.column_stack((xs.ravel(), ys.ravel())).astype(float)
++    return first, first + SHIFT
++
++
++def test_group_maps_into_an_overlapping_photo_with_its_margin() -> None:
++    """Dense nearby matches move the outline and add a small clearance."""
++    result: Outcome = transfer_polygon(GROUP, grid_matches(20), frame("a"), frame("b"))
++
++    assert result is not None
++    status, reason, mapped, margin, local = result
++    assert status == "transferred" and reason == ""
++    assert mapped is not None and np.allclose(mapped, GROUP + SHIFT, atol=0.01)
++    assert margin <= 1 and local >= 8
++
++
++def test_sparse_matches_near_the_group_are_flagged_not_trusted() -> None:
++    """A real overlap with few matches by the birds is reported as unsupported."""
++    first: Coordinates
++    second: Coordinates
++    first, second = grid_matches(20)
++    far: NDArray[np.bool_] = np.linalg.norm(first - GROUP.mean(axis=0), axis=1) > 120
++    result = transfer_polygon(GROUP, (first[far], second[far]), frame("a"), frame("b"))
++
++    assert result is not None and result[0] == "unsupported"
++    assert "near the group" in result[1]
++
++
++def test_photos_without_overlap_are_skipped() -> None:
++    """Too few matches overall means the group is not in that photo."""
++    first: Coordinates
++    second: Coordinates
++    first, second = grid_matches(20)
++    assert (
++        transfer_polygon(GROUP, (first[:5], second[:5]), frame("a"), frame("c")) is None
++    )
++
++
++def test_transferred_group_blocks_cutlines_in_the_other_photo() -> None:
++    """The other photo's mask covers the carried outline plus clearance."""
++    frames: list[Frame] = [frame("a.png", (GROUP,)), frame("b.png"), frame("c.png")]
++    matches: dict[IndexPair, PointPair] = {(0, 1): grid_matches(20)}
++
++    updated: list[Frame]
++    transfers: list[GroupTransfer]
++    updated, transfers = transfer_groups(frames, matches)
++
++    assert [item.status for item in transfers] == ["transferred"]
++    assert transfers[0].describe(updated)["target_photo"] == "b.png"
++    mask: NDArray[np.uint8] | None = updated[1].protected_mask
++    assert mask is not None
++    x: int
++    y: int
++    x, y = np.rint(GROUP.mean(axis=0) + SHIFT).astype(int)
++    assert mask[y, x] == 1
++    assert updated[2].protected_mask is None
++    assert updated[0].protected_margins == ()
+-- 
+2.43.0
+
