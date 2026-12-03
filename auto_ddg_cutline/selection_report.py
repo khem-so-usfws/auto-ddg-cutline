@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import json
 from collections import defaultdict
+from collections.abc import Callable
+from datetime import datetime
 from html import escape
 from pathlib import Path
 from typing import Any
@@ -37,6 +39,13 @@ table { border-collapse: collapse; }
 th, td { border-bottom: 1px solid #c8d6d7; padding: .35rem .65rem; text-align: left; }
 .pair-controls { align-items: center; flex-wrap: wrap; gap: .5rem; margin-bottom: .6rem; }
 .pair-controls:not([hidden]) { display: flex; }
+.pass-timeline { width: 100%; min-width: 40rem; height: auto; max-width: 60rem; display: block; }
+.pass-scroll { overflow-x: auto; }
+.pass-timeline .tick { stroke: #8a9ba0; stroke-width: 2; }
+.pass-timeline .counted { fill: #257de0; stroke: white; stroke-width: 2; }
+.pass-timeline text { fill: #172c33; font: 12px system-ui, sans-serif; }
+.pass-timeline .axis { fill: #385761; }
+.pass-table { overflow-x: auto; }
 .pair-controls select { max-width: min(100%, 42rem); }
 .native-scroll { height: 26rem; overflow: auto; background: #172c33; }
 .native-photo { position: relative; }
@@ -426,6 +435,165 @@ def pass_flags(plan: dict[str, Any], rows: list[dict[str, Any]]) -> list[str]:
     return parts
 
 
+TIMELINE_WIDTH: int = 960
+TIMELINE_LABEL: int = 70
+TIMELINE_ROW: int = 44
+
+
+def section_of(plan: dict[str, Any]) -> dict[int, int]:
+    """Map each counting photo to the section whose route includes it.
+
+    Args:
+        plan: Selection plan.
+
+    Returns:
+        Section id per photo index.
+    """
+    owner: dict[int, int] = {}
+    for section in plan["sections"]:
+        for index in section["order"]:
+            owner.setdefault(index, section["id"])
+    for index in plan["counting_set"]:
+        owner.setdefault(index, 0)
+    return owner
+
+
+def pass_timeline(plan: dict[str, Any], rows: list[dict[str, Any]]) -> str:
+    """Draw each pass as a row of photos in capture order.
+
+    Every photo is a grey tick at its time since the pass started. Counting
+    photos are blue dots labeled with their section number, so sections are
+    read from text rather than from many colors.
+
+    Args:
+        plan: Selection plan with capture passes.
+        rows: Photo rows from the plan.
+
+    Returns:
+        An inline SVG, or an empty string without timed passes.
+    """
+    sections: dict[int, int] = section_of(plan)
+    tracks: list[tuple[int, list[tuple[float, int]]]] = []
+    for item in plan["capture_passes"]["passes"]:
+        stamps: list[tuple[datetime, int]] = sorted(
+            (datetime.fromisoformat(rows[i]["capture_time"]), i)
+            for i in item["photos"]
+            if rows[i].get("capture_time")
+        )
+        if stamps:
+            start: datetime = stamps[0][0]
+            tracks.append(
+                (
+                    item["pass"],
+                    [((time - start).total_seconds(), i) for time, i in stamps],
+                )
+            )
+    if not tracks:
+        return ""
+    span: float = max(max(offset for offset, _ in track) for _, track in tracks) or 1.0
+    plot: float = TIMELINE_WIDTH - TIMELINE_LABEL - 20
+    height: int = TIMELINE_ROW * len(tracks) + 34
+    marks: list[str] = []
+    for row_number, (number, track) in enumerate(tracks):
+        y: float = 24 + TIMELINE_ROW * row_number + TIMELINE_ROW / 2
+        marks.append(f'<text x="0" y="{y + 4:.0f}">Pass {number}</text>')
+        dots: list[str] = []
+        for offset, index in track:
+            x: float = TIMELINE_LABEL + plot * offset / span
+            name: str = escape(rows[index]["name"])
+            section: int | None = sections.get(index)
+            # Hit target wider than the 2 px tick, with a native tooltip.
+            tip: str = f"{name}, {offset:.0f} s into pass {number}" + (
+                f", counting photo in section {section}" if section else ""
+            )
+            marks.append(
+                f'<g><title>{tip}</title><rect x="{x - 4:.1f}" y="{y - 10:.1f}" '
+                f'width="8" height="20" fill="transparent"/>'
+                f'<line class="tick" x1="{x:.1f}" x2="{x:.1f}" y1="{y - 7:.1f}" '
+                f'y2="{y + 7:.1f}"/></g>'
+            )
+            if section is not None:
+                label: str = str(section) if section else "·"
+                dots.append(
+                    f'<g><title>{tip}</title><a href="#photo-{index}">'
+                    f'<circle class="counted" cx="{x:.1f}" cy="{y:.1f}" r="5"/></a>'
+                    f'<text x="{x:.1f}" y="{y - 10:.1f}" text-anchor="middle">'
+                    f"{label}</text></g>"
+                )
+        # Counting dots sit above every tick so none is hidden.
+        marks.extend(dots)
+    axis_y: float = height - 6
+    marks.append(
+        f'<text class="axis" x="{TIMELINE_LABEL}" y="{axis_y:.0f}">0 s</text>'
+        f'<text class="axis" x="{TIMELINE_WIDTH - 20}" y="{axis_y:.0f}" '
+        f'text-anchor="end">{span:.0f} s since the pass started</text>'
+    )
+    return (
+        '<div class="pass-scroll">'
+        f'<svg class="pass-timeline" viewBox="0 0 {TIMELINE_WIDTH} {height}" '
+        'role="img" aria-label="Photos in each capture pass, with counting photos '
+        'marked by section number">' + "".join(marks) + "</svg></div>"
+    )
+
+
+def section_pass_table(
+    plan: dict[str, Any], link: Callable[[int], str], previews: dict[IndexPair, str]
+) -> str:
+    """Tabulate which passes each counting section draws its photos from.
+
+    Args:
+        plan: Selection plan with capture passes.
+        link: Builds a link to a photo card.
+        previews: Anchors of paired-cutline cards by photo pair.
+
+    Returns:
+        An HTML table with one row per section and one column per pass.
+    """
+    rows: list[dict[str, Any]] = plan["photos"]
+    numbers: list[int] = [item["pass"] for item in plan["capture_passes"]["passes"]]
+    capture: dict[tuple[int, ...], dict[str, Any]] = {
+        tuple(pair["photos"]): pair["capture"]
+        for pair in plan["overlap_pairs"]
+        if "capture" in pair
+    }
+    head: str = "".join(f"<th>Pass {number}</th>" for number in numbers)
+    body: list[str] = []
+    for section in plan["sections"]:
+        order: list[int] = section["order"]
+        if not order:
+            continue
+        cells: list[str] = []
+        for number in numbers:
+            members: list[int] = [i for i in order if rows[i].get("pass") == number]
+            cells.append(
+                f"<td>{len(members)}</td>"
+                if not members
+                else f"<td><details><summary>{len(members)}</summary>"
+                + ", ".join(link(i) for i in members)
+                + "</details></td>"
+            )
+        untimed: int = sum(rows[i].get("pass") is None for i in order)
+        joins: list[str] = []
+        for walk in section["handoff_walks"]:
+            for first, second in zip(walk, walk[1:]):
+                pair: IndexPair = (min(first, second), max(first, second))
+                details: dict[str, Any] | None = capture.get(pair)
+                if details and details["cross_pass"]:
+                    a, b = details["passes"]
+                    text: str = f"pass {a} → {b}, {details['seconds_apart']:g} s apart"
+                    anchor: str | None = previews.get(pair)
+                    joins.append(f'<a href="#{anchor}">{text}</a>' if anchor else text)
+        body.append(
+            f'<tr><th>Section {section["id"]}</th>{"".join(cells)}'
+            f"<td>{untimed}</td><td>{'; '.join(joins) or 'none'}</td></tr>"
+        )
+    return (
+        '<div class="pass-table"><table><thead><tr><th>Counting photos</th>'
+        f"{head}<th>No time</th><th>Cutlines between passes</th></tr></thead>"
+        f'<tbody>{"".join(body)}</tbody></table></div>'
+    )
+
+
 def write_selection_report(
     job: Path, plan: dict[str, Any], frames: list[Frame]
 ) -> None:
@@ -811,6 +979,17 @@ def write_selection_report(
                 body.append("</details>")
 
     body.append('<h2 id="sections">Counting set</h2>')
+    if plan.get("capture_passes"):
+        body.extend(
+            [
+                "<h3>Counting sections by capture pass</h3>",
+                "<p>Each row is a pass, in capture order from the time it started. "
+                "Grey ticks are every photo in the pass; blue dots are counting photos, "
+                "labeled with their section. Hover a mark for the photo name.</p>",
+                pass_timeline(plan, rows),
+                section_pass_table(plan, link, previews),
+            ]
+        )
     displayed: list[int] = []
     for section in plan["sections"]:
         order: list[int] = section["order"]
@@ -818,6 +997,11 @@ def write_selection_report(
             continue
         displayed.extend(order)
         body.append(f'<h3>Section {section["id"]}</h3><p>{links(order, " → ")}</p>')
+        if plan.get("capture_passes"):
+            route: list[str] = [str(rows[index].get("pass") or "?") for index in order]
+            body.append(
+                f'<p class="status">Pass of each photo: {" → ".join(route)}</p>'
+            )
         if section["handoff_walks"] != [order]:
             body.append(
                 "<p>Connected handoff routes · "

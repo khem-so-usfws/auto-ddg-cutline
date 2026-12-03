@@ -21,7 +21,11 @@ from auto_ddg_cutline.passes import (
     read_passes,
 )
 from auto_ddg_cutline.selection import Routes, add_capture_passes
-from auto_ddg_cutline.selection_report import capture_note, pass_flags
+from auto_ddg_cutline.selection_report import (
+    capture_note,
+    pass_flags,
+    write_selection_report,
+)
 
 SETTINGS: PassSettings = PassSettings(gap_seconds=60, moved_warning_seconds=120)
 
@@ -305,6 +309,11 @@ def test_selection_counts_a_shared_area_from_its_owning_pass(
     assert timed["photos"][0]["pass"] == 2
     assert timed["capture_passes"]["owned_areas_by_pass"] == {"1": 2 * CELL_COUNT}
     assert timed["summary"]["capture_passes"] == 2
+    write_selection_report(tmp_path, timed, frames)
+    page: str = (tmp_path / "selection-plan.html").read_text(encoding="utf-8")
+    assert "Counting sections by capture pass" in page
+    assert 'class="pass-timeline"' in page and "<th>Pass 2</th>" in page
+    assert "Pass of each photo: 1" in page
 
 
 def chain(seconds: list[float], links: dict[tuple[int, int], int]) -> CapturePasses:
