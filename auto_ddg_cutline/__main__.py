@@ -13,6 +13,10 @@ import cv2
 from .colmap import DEFAULT_CPU_THREADS, Device
 from .geometry import Coordinates, Frame, Method, Orientation, Seam, load_frame, propose
 from .milestone2 import ColmapOutput, run_colmap
+from .passes import (
+    DEFAULT_PAUSE_FACTOR,
+    PassSettings,
+)
 from .review import write_review
 from .sequence import TripleReview, review_triple
 from .sidecars import SidecarEdit, plan_edits, write_edits
@@ -94,6 +98,19 @@ def parser() -> argparse.ArgumentParser:
         type=int,
         metavar="PERCENT",
         help="assess additional verified overlaps and target a compact counting set",
+    )
+    arguments.add_argument(
+        "--no-capture-passes",
+        action="store_true",
+        help="do not group photos into capture passes from EXIF times and overlaps",
+    )
+    arguments.add_argument(
+        "--pass-pause-factor",
+        type=float,
+        default=DEFAULT_PAUSE_FACTOR,
+        metavar="FACTOR",
+        help="without overlap, a gap this many times the usual shooting interval "
+        f"starts a new pass (testing; default: {DEFAULT_PAUSE_FACTOR:g})",
     )
     arguments.add_argument(
         "--run-local-sfm",
@@ -347,6 +364,8 @@ def run(args: argparse.Namespace) -> int:
         raise ValueError("--target-photo-percent requires automatic COLMAP selection.")
     if args.run_local_sfm and args.output != "selection-plan":
         raise ValueError("--run-local-sfm requires --output selection-plan.")
+    if args.pass_pause_factor <= 1:
+        raise ValueError("--pass-pause-factor must be greater than 1.")
     if args.list or (args.select is None and not args.all):
         print("Available photos")
         for index, path in enumerate(images, start=1):
@@ -426,6 +445,11 @@ def run(args: argparse.Namespace) -> int:
             compare_shared_patches=args.compare_shared_patches,
             counting_order=counting_order,
             target_photo_percent=args.target_photo_percent,
+            pass_settings=(
+                PassSettings(args.pass_pause_factor)
+                if args.output == "selection-plan" and not args.no_capture_passes
+                else None
+            ),
         )
 
     if (

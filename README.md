@@ -33,7 +33,7 @@ Open a 64-bit Windows Anaconda Prompt in the companion repo. The release ZIP con
 ```bat
 conda activate auto-ddg-cutline
 python -m pip install -r requirements-release.txt
-build_windows.bat --version 0.1.6
+build_windows.bat --version 0.1.7
 ```
 
 The batch script runs the tests, checks the packaged launcher and worker, then creates the ZIP and checksum under `dist\releases`. Use `--output-dir "C:\Temp\cutline-releases"` to choose another location.
@@ -132,6 +132,12 @@ To pin or exclude the same photos across analysis runs, save a rules file and ch
 The report records gaps if a rule excludes the only eligible view of a documented area. `selection-plan.json` saves the photo IDs, hashes, handoff routes, draft lines and keep points in stored source pixels. Use `run.json` for stage timings and review counts. Use `--count-selection 2,4-6` with `--all --output selection-plan` to review a fixed counting set while retaining the whole folder as overlap evidence. The launcher can export the lines directly from the reviewed result.
 
 Add `--target-photo-percent 25` to the saved-match selection command to check the rest of the verified overlap pairs and compare compact selection with the full documented-coverage proposals. Check sections with no counting photo, documented gaps and suggested bridges in the report before accepting the selection. Well-supported unique terrain, separate documented sections and analyst pins can take the proposal above the target.
+
+### Capture passes, sections and overview photos
+
+When the helicopter circles the island more than once, the same ledge appears in several passes, from different angles. Selection reads each photo's EXIF capture time (DateTimeOriginal) and walks the photos in capture order, using verified overlaps together with the camera's own shooting rhythm. A photo that overlaps one of the last three photos stays in their pass and section, even after a long hover. A photo with no overlap starts a new pass after a pause longer than five times the usual shooting interval (the median of the preceding ten, and at least 2 s); after a shorter gap it stays in the pass but starts a new section, such as the next rock. A photo whose strongest match is a photo taken much earlier in the current pass revisits terrain and starts a new pass. Overview photos, taken from further away, are recognized when at least three of their matched photos, and at least three quarters of them, appear at under half their own size. They join no pass and are never counted; list photos under `"overview"` in the selection rules to mark overviews by hand, or under `keep` to count one anyway.
+
+Counting sections follow these continuous runs, with counting photos joined in capture order. Where two runs overlap enough for the cutline planner to draw a line, one cutline joins them into a single section and is flagged when it joins two passes. Runs that do not overlap stay separate sections instead of being reported as unresolved joins. Automatic selection gives each documented area to the pass with the most views of it, with ties going to the earlier pass. The report shows a pass timeline with counting photos labeled by section and overviews as rings, and a table of sections by pass with the reason each run starts. `selection-plan.json` saves each photo's `capture_time`, `pass`, `pass_section` and `overview` flag, a `capture_passes` summary, and a `capture` entry on each draft pair. Refinement keeps the pass numbers from the initial analysis. Clear **Group photos into capture passes** under **Advanced**, or pass `--no-capture-passes`, to turn this off. `--pass-pause-factor` changes the factor of five for testing.
 
 ### Generate drafts from local SfM
 

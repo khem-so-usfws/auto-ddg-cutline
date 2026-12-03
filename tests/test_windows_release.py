@@ -7,6 +7,7 @@ import hashlib
 import json
 import subprocess
 import sys
+import threading
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -244,7 +245,7 @@ def test_release_zip_preserves_bundle_tree_and_checksum(tmp_path: Path) -> None:
     assert release_version("0.1.0-rc.1") == "0.1.0-rc.1"
     (bundle / "release.json").write_text('{"version": "0.1.3"}', encoding="utf-8")
     assert launcher_title(bundle) == "Auto-DDG Cutline 0.1.3"
-    assert launcher_title() == "Auto-DDG Cutline 0.1.6"
+    assert launcher_title() == "Auto-DDG Cutline 0.1.7"
     with pytest.raises(argparse.ArgumentTypeError):
         release_version("../0.1.0")
 
@@ -258,12 +259,21 @@ def test_worker_can_exit_while_the_launcher_keeps_stdin_open() -> None:
         "--engine",
         "--help",
     ]
+    output: list[bytes] = []
     with subprocess.Popen(
         command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
     ) as process:
-        assert process.wait(timeout=20) == 0
         assert process.stdout is not None
-        assert b"--reuse-matches" in process.stdout.read()
+        # Drain stdout while waiting: a Windows pipe holds only 4 KiB, and the
+        # help text is longer, so an unread pipe would block the worker.
+        # communicate() is not used because it would close stdin.
+        reader: threading.Thread = threading.Thread(
+            target=lambda: output.append(process.stdout.read()), daemon=True
+        )
+        reader.start()
+        assert process.wait(timeout=20) == 0
+        reader.join(timeout=20)
+    assert b"--reuse-matches" in b"".join(output)
 
 
 def test_export_uses_saved_drafts_and_detects_changed_photos(tmp_path: Path) -> None:

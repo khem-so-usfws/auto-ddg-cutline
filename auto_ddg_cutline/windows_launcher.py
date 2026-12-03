@@ -80,6 +80,7 @@ class AnalysisOptions:
     diagnostics: bool = False
     compare_shared_patches: bool = False
     target_photo_percent: int | None = None
+    capture_passes: bool = True
 
 
 def job_arguments(options: AnalysisOptions) -> list[str]:
@@ -140,6 +141,8 @@ def job_arguments(options: AnalysisOptions) -> list[str]:
         and not options.diagnostics
     ):
         args.extend(["--target-photo-percent", str(options.target_photo_percent)])
+    if not options.capture_passes and not options.diagnostics:
+        args.append("--no-capture-passes")
     if options.verbose:
         args.append("--verbose")
     if options.profile:
@@ -378,6 +381,7 @@ class Launcher:
             value=str(DEFAULT_TARGET_PHOTO_PERCENT)
         )
         self.threads: tk.StringVar = tk.StringVar(value="1")
+        self.capture_passes: tk.BooleanVar = tk.BooleanVar(value=True)
         self.advanced: tk.BooleanVar = tk.BooleanVar(value=False)
         self.protect_groups: tk.BooleanVar = tk.BooleanVar(value=False)
         self.replace_drafts: tk.BooleanVar = tk.BooleanVar(value=False)
@@ -578,6 +582,13 @@ class Launcher:
         ttk.Label(selection, text="Clear for full documented coverage").pack(
             side="left"
         )
+        grouping: ttk.Checkbutton = ttk.Checkbutton(
+            self.advanced_panel,
+            text="Group photos into capture passes",
+            variable=self.capture_passes,
+        )
+        grouping.grid(row=6, column=0, sticky="w", pady=3)
+        self.editors.append(grouping)
 
     def toggle_advanced(self) -> None:
         """Keep diagnostics and tuning out of the main workflow."""
@@ -1062,6 +1073,7 @@ class Launcher:
                     diagnostics=diagnostics,
                     compare_shared_patches=self.compare_shared_patches.get(),
                     target_photo_percent=target_percent,
+                    capture_passes=self.capture_passes.get(),
                 )
             )
         except (OSError, ValueError) as error:

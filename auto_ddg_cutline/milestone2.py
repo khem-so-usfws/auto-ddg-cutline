@@ -51,6 +51,14 @@ from .geometry import (
 )
 from .group_transfer import GroupTransfer, transfer_groups
 from .local_sfm import run_local_sfm
+from .passes import (
+    MIN_LINK_INLIERS,
+    CapturePasses,
+    PassSettings,
+    detect_overviews,
+    pair_scale,
+    read_passes,
+)
 from .match_cache import MatchAssets, copy_database, load_matches
 from .paired import (
     CountSide,
@@ -453,6 +461,7 @@ def run_colmap(
     refinement_selection: Path | None = None,
     compare_shared_patches: bool = False,
     target_photo_percent: int | None = None,
+    pass_settings: PassSettings | None = None,
 ) -> int:
     """Analyze selected native photos and optionally append editable drafts.
 
@@ -475,6 +484,8 @@ def run_colmap(
         refinement_selection: Saved input selection for a higher-resolution review.
         compare_shared_patches: Test full-folder alignment and selection on one block.
         target_photo_percent: Soft compact-selection target as a percentage of input photos.
+        pass_settings: Group a selection plan's photos into capture passes
+            from EXIF times. None leaves passes out.
 
     Returns:
         Zero for a supported result, including a reported partial result.
@@ -721,6 +732,62 @@ def run_colmap(
                         ],
                     )
                     frames, transfers = transfer_groups(frames, group_matches)
+            passes: CapturePasses | None = None
+            if pass_settings is not None:
+                position: dict[str, int] = {
+                    photo.path.name: index for index, photo in enumerate(ordered)
+                }
+                links: dict[tuple[int, int], int] = {}
+                # Verified overlaps tell passes apart where capture times cannot.
+                for row in manifest["verified_pairs"]:
+                    low: int
+                    high: int
+                    low, high = sorted(position[name] for name in row["images"])
+                    links[low, high] = row["inliers"]
+                fixed: list[int | None] | None = selection_snapshot.get(
+                    "capture_passes"
+                )
+                overviews: dict[int, dict[str, Any]] = {}
+                if fixed is None:
+                    with report.phase("overview_detection"):
+                        # Overviews see their neighbours' terrain at a smaller scale.
+                        strong: list[IndexPair] = sorted(
+                            pair
+                            for pair, count in links.items()
+                            if count >= MIN_LINK_INLIERS
+                        )
+                        scales: dict[IndexPair, float] = {}
+                        for pair, (first, second) in indexed_matches(
+                            assets.database, ordered, strong
+                        ).items():
+                            scale: float | None = pair_scale(first, second)
+                            if scale is not None:
+                                scales[pair] = scale
+                        overviews = {
+                            index: evidence
+                            for index, evidence in detect_overviews(scales).items()
+                            if index not in rules.keep
+                        }
+                        overviews |= {
+                            index: {"source": "rules"} for index in rules.overview
+                        }
+                passes = read_passes(
+                    [photo.path for photo in ordered],
+                    pass_settings,
+                    fixed=fixed,
+                    links=links,
+                    overviews=overviews,
+                )
+                manifest["capture_passes"] = passes.count
+                manifest["overview_photos"] = [
+                    ordered[index].path.name for index in sorted(overviews)
+                ]
+                print(
+                    f"Capture passes: {passes.count} from EXIF times and overlaps, "
+                    f"{len(overviews)} overview photos, "
+                    f"{sum(time is None for time in passes.times)} photos without a time.",
+                    flush=True,
+                )
             plan: dict[str, Any] = build_selection_plan(
                 assets.database,
                 ordered,
@@ -732,6 +799,7 @@ def run_colmap(
                 refinement=refinement_selection is not None,
                 target_photo_percent=target_photo_percent,
                 refinement_routes=selection_snapshot.get("refinement_routes"),
+                passes=passes,
             )
             drafts: list[Handoff] = []
             if local_sfm:
@@ -751,6 +819,9 @@ def run_colmap(
                     local_sfm_blocks_run=len(plan["local_sfm"]["blocks"]),
                     local_sfm_draft_handoffs=len(drafts),
                 )
+                if passes is not None:
+                    for pair in plan["local_sfm"].get("drafts", []):
+                        pair["capture"] = passes.describe_pair(*pair["photos"])
                 print(
                     f"Local SfM: {len(drafts)} draft paired cutlines. Review the keep sides in the selection report.",
                     flush=True,
@@ -799,8 +870,23 @@ def run_colmap(
                     "Comparing photo selection using whole-folder sparse alignment.",
                     flush=True,
                 )
+                # The pilot compares selections, so overviews stay uncounted there too.
+                pilot_rules: Rules = replace(
+                    rules,
+                    exclude=rules.exclude
+                    | rules.overview
+                    | (passes.overview_indices if passes is not None else frozenset()),
+                )
                 pilot: dict[str, Any] = run_shared_patch_pilot(
-                    plan, engine, flags, assets, photos, frames, rules, job, report
+                    plan,
+                    engine,
+                    flags,
+                    assets,
+                    photos,
+                    frames,
+                    pilot_rules,
+                    job,
+                    report,
                 )
                 plan["shared_patch_pilot"] = pilot
                 manifest["shared_patch_pilot"] = {
