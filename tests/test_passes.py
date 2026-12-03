@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import struct
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -305,3 +305,61 @@ def test_selection_counts_a_shared_area_from_its_owning_pass(
     assert timed["photos"][0]["pass"] == 2
     assert timed["capture_passes"]["owned_areas_by_pass"] == {"1": 2 * CELL_COUNT}
     assert timed["summary"]["capture_passes"] == 2
+
+
+def chain(seconds: list[float], links: dict[tuple[int, int], int]) -> CapturePasses:
+    """Group photos taken at these offsets with these verified overlaps.
+
+    Args:
+        seconds: Capture offsets from the first photo.
+        links: Inlier counts keyed by (lower, higher) photo index.
+
+    Returns:
+        The passes found from time and overlap together.
+    """
+    start: datetime = datetime(2026, 6, 14, 9, 0, 0)
+    times: list[datetime | None] = [
+        start + timedelta(seconds=offset) for offset in seconds
+    ]
+    return group_passes(times, SETTINGS, links)
+
+
+def test_overlap_keeps_a_pass_together_across_a_long_pause() -> None:
+    """A hover longer than the gap setting does not split continuous photos."""
+    passes: CapturePasses = chain(
+        [0, 3, 300, 303], {(0, 1): 90, (1, 2): 80, (2, 3): 90}
+    )
+
+    assert passes.passes == (1, 1, 1, 1)
+
+
+def test_quick_return_over_the_same_terrain_starts_a_new_pass() -> None:
+    """A photo that matches the start of the pass, not its last photos, revisits."""
+    offsets: list[float] = [10.0 * index for index in range(10)] + [95.0, 100.0]
+    links: dict[tuple[int, int], int] = {(i, i + 1): 90 for i in range(9)}
+    links |= {(0, 10): 120, (9, 10): 30, (10, 11): 90, (1, 11): 100}
+
+    passes: CapturePasses = chain(offsets, links)
+
+    assert passes.passes == (1,) * 10 + (2, 2)
+    assert passes.boundaries[1] == {
+        "pass": 2,
+        "photo": 10,
+        "reason": "revisits terrain",
+        "revisits_photo": 0,
+    }
+    names: list[str] = [f"IMG_{index}.JPG" for index in range(12)]
+    described: dict[str, Any] = passes.describe(names)
+    assert described["passes"][1]["started_because"] == (
+        "revisits terrain first seen in IMG_0.JPG"
+    )
+
+
+def test_time_gap_splits_only_without_overlap() -> None:
+    """No matches and a long gap split; no matches and a short gap continue."""
+    passes: CapturePasses = chain([0, 3, 6, 200], {(0, 1): 90})
+
+    assert passes.passes == (1, 1, 1, 2)
+    assert passes.boundaries[1]["reason"] == (
+        "194 s gap and no overlap with the photos before it"
+    )

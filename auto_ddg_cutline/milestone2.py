@@ -727,10 +727,21 @@ def run_colmap(
                     frames, transfers = transfer_groups(frames, group_matches)
             passes: CapturePasses | None = None
             if pass_settings is not None:
+                position: dict[str, int] = {
+                    photo.path.name: index for index, photo in enumerate(ordered)
+                }
+                links: dict[tuple[int, int], int] = {}
+                # Verified overlaps tell passes apart where capture times cannot.
+                for row in manifest["verified_pairs"]:
+                    low: int
+                    high: int
+                    low, high = sorted(position[name] for name in row["images"])
+                    links[low, high] = row["inliers"]
                 passes = read_passes(
                     [photo.path for photo in ordered],
                     pass_settings,
                     fixed=selection_snapshot.get("capture_passes"),
+                    links=links,
                 )
                 manifest["capture_passes"] = passes.count
                 print(

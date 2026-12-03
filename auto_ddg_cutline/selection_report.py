@@ -405,7 +405,7 @@ def pass_flags(plan: dict[str, Any], rows: list[dict[str, Any]]) -> list[str]:
     listed: str = "".join(
         f'<li>Pass {item["pass"]}: {len(item["photos"])} photos from '
         f'{escape(item["first_photo"])}, {escape(item["start"][11:19])} to '
-        f'{escape(item["end"][11:19])}</li>'
+        f'{escape(item["end"][11:19])}. Started: {escape(item["started_because"])}</li>'
         for item in passes["passes"]
     )
     parts: list[str] = [
