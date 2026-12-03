@@ -133,6 +133,10 @@ The report records gaps if a rule excludes the only eligible view of a documente
 
 Add `--target-photo-percent 25` to the saved-match selection command to check the rest of the verified overlap pairs and compare compact selection with the full documented-coverage proposals. Check sections with no counting photo, documented gaps and suggested bridges in the report before accepting the selection. Well-supported unique terrain, separate documented sections and analyst pins can take the proposal above the target.
 
+### Capture passes (experimental)
+
+When the helicopter circles the island more than once, the same ledge appears in several passes, from different angles and minutes apart. Selection reads each photo's EXIF capture time (DateTimeOriginal) and starts a new pass after a gap longer than `--pass-gap` seconds (default 60; `0` turns passes off). Automatic selection gives each documented area to the pass with the most views of it, with ties going to the earlier pass. Handoffs between counting photos prefer routes within one pass. A cutline that joins two passes, or joins photos taken more than `--moved-bird-warning` seconds apart (default 120), is flagged in the report because birds may have moved between the two photos. `selection-plan.json` saves each photo's `capture_time` and `pass`, a `capture_passes` summary, and a `capture` entry on each draft pair. Refinement keeps the pass numbers from the initial analysis. The launcher has both settings under **Advanced**. Photos without a capture time keep all their coverage and belong to no pass.
+
 ### Generate drafts from local SfM
 
 Add `--run-local-sfm` to run the suggested local blocks using the same verified matches. The installed COLMAP mapper must support `--Mapper.image_list_path` or `--image_list_path`. The tool copies the match database once and reuses it across the local blocks.

@@ -13,6 +13,11 @@ import cv2
 from .colmap import DEFAULT_CPU_THREADS, Device
 from .geometry import Coordinates, Frame, Method, Orientation, Seam, load_frame, propose
 from .milestone2 import ColmapOutput, run_colmap
+from .passes import (
+    DEFAULT_MOVED_WARNING_SECONDS,
+    DEFAULT_PASS_GAP_SECONDS,
+    PassSettings,
+)
 from .review import write_review
 from .sequence import TripleReview, review_triple
 from .sidecars import SidecarEdit, plan_edits, write_edits
@@ -94,6 +99,22 @@ def parser() -> argparse.ArgumentParser:
         type=int,
         metavar="PERCENT",
         help="assess additional verified overlaps and target a compact counting set",
+    )
+    arguments.add_argument(
+        "--pass-gap",
+        type=float,
+        default=DEFAULT_PASS_GAP_SECONDS,
+        metavar="SECONDS",
+        help="start a new capture pass after this EXIF time gap; 0 turns passes off "
+        f"(default: {DEFAULT_PASS_GAP_SECONDS:g})",
+    )
+    arguments.add_argument(
+        "--moved-bird-warning",
+        type=float,
+        default=DEFAULT_MOVED_WARNING_SECONDS,
+        metavar="SECONDS",
+        help="flag cutline photos taken further apart than this "
+        f"(default: {DEFAULT_MOVED_WARNING_SECONDS:g})",
     )
     arguments.add_argument(
         "--run-local-sfm",
@@ -347,6 +368,10 @@ def run(args: argparse.Namespace) -> int:
         raise ValueError("--target-photo-percent requires automatic COLMAP selection.")
     if args.run_local_sfm and args.output != "selection-plan":
         raise ValueError("--run-local-sfm requires --output selection-plan.")
+    if args.pass_gap < 0:
+        raise ValueError("--pass-gap must be zero or a positive number of seconds.")
+    if args.moved_bird_warning <= 0:
+        raise ValueError("--moved-bird-warning must be a positive number of seconds.")
     if args.list or (args.select is None and not args.all):
         print("Available photos")
         for index, path in enumerate(images, start=1):
@@ -426,6 +451,11 @@ def run(args: argparse.Namespace) -> int:
             compare_shared_patches=args.compare_shared_patches,
             counting_order=counting_order,
             target_photo_percent=args.target_photo_percent,
+            pass_settings=(
+                PassSettings(args.pass_gap, args.moved_bird_warning)
+                if args.output == "selection-plan" and args.pass_gap > 0
+                else None
+            ),
         )
 
     if (

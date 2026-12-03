@@ -29,6 +29,7 @@ from .colmap_model import Photo
 from .geometry import MIN_CUTLINE_MATCHES, Coordinates
 from .milestone2 import run_colmap
 from .paired import CountSide, IndexPair, review_handoffs
+from .passes import PassSettings
 from .polygons import simple_polygon
 from .selection import RefinementRoutes, pair_index
 from .sidecars import (
@@ -368,6 +369,10 @@ def save_tier2_selection(
     }
     if "export_pairs" in plan:
         selection["refinement_routes"] = refinement_route_requests(plan, selected)
+    if "capture_passes" in plan:
+        # Keep the initial pass numbers: the checked photos alone have longer
+        # time gaps wherever unchecked photos were skipped.
+        selection["capture_passes"] = [rows[index].get("pass") for index in selected]
     if protect_groups:
         groups: dict[str, list[list[list[float]]]] = {}
         for photo in photos:
@@ -448,6 +453,7 @@ def refine_review(
     checked: list[Path] = [
         folder / row["name"] for row in read_json(snapshot)["photos"]
     ]
+    passes: dict[str, Any] | None = read_json(plan_path).get("capture_passes")
     print(f"Refining cutlines for {len(checked)} checked photos.", flush=True)
     return run_colmap(
         checked,
@@ -462,6 +468,11 @@ def refine_review(
         local_sfm=len(checked) >= 3,
         counting_order=list(range(len(checked))),
         refinement_selection=snapshot,
+        pass_settings=(
+            PassSettings(passes["gap_seconds"], passes["moved_warning_seconds"])
+            if passes is not None
+            else None
+        ),
     )
 
 

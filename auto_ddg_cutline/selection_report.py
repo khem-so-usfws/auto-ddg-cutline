@@ -363,6 +363,69 @@ def photo_card(
     )
 
 
+def capture_note(capture: dict[str, Any] | None) -> str:
+    """Describe a cutline's capture timing when it needs a second look.
+
+    Args:
+        capture: The pair's capture entry from selection-plan.json, if any.
+
+    Returns:
+        Report text, empty when the pair is within one pass and close in time.
+    """
+    if not capture:
+        return ""
+    note: str = ""
+    if capture["cross_pass"]:
+        first, second = capture["passes"]
+        note += (
+            f" Joins pass {first} to pass {second}: check the overlap from both angles."
+        )
+    if capture["birds_may_have_moved"]:
+        note += (
+            f' Taken {capture["seconds_apart"]:g} s apart: birds near the line may '
+            "have moved."
+        )
+    return note
+
+
+def pass_flags(plan: dict[str, Any], rows: list[dict[str, Any]]) -> list[str]:
+    """Summarize capture passes and the cutlines that join them.
+
+    Args:
+        plan: Selection plan.
+        rows: Photo rows from the plan.
+
+    Returns:
+        HTML paragraphs for the review flags, empty without pass data.
+    """
+    passes: dict[str, Any] | None = plan.get("capture_passes")
+    if passes is None:
+        return []
+    summary: dict[str, Any] = plan["summary"]
+    listed: str = "".join(
+        f'<li>Pass {item["pass"]}: {len(item["photos"])} photos from '
+        f'{escape(item["first_photo"])}, {escape(item["start"][11:19])} to '
+        f'{escape(item["end"][11:19])}</li>'
+        for item in passes["passes"]
+    )
+    parts: list[str] = [
+        f'<p>Found {summary["capture_passes"]} capture passes, starting a new pass '
+        f'after a {passes["gap_seconds"]:g} s gap. '
+        f'{summary["cross_pass_handoffs"]} cutlines join two passes and '
+        f'{summary["moved_bird_warnings"]} join photos taken more than '
+        f'{passes["moved_warning_seconds"]:g} s apart.</p><ul>{listed}</ul>'
+    ]
+    missing: list[int] = passes["photos_without_capture_time"]
+    if missing:
+        parts.append(
+            '<p class="card warning">These photos have no EXIF capture time, so '
+            "they belong to no pass: "
+            + escape(", ".join(rows[index]["name"] for index in missing))
+            + ".</p>"
+        )
+    return parts
+
+
 def write_selection_report(
     job: Path, plan: dict[str, Any], frames: list[Frame]
 ) -> None:
@@ -435,6 +498,7 @@ def write_selection_report(
             warnings: list[str] = pair["handoff"]["warnings"]
             if warnings:
                 label += " " + escape(" ".join(warnings))
+            label += capture_note(pair.get("capture"))
         title: str = " / ".join(escape(rows[index]["name"]) for index in pair["photos"])
         draft_attribute: str = " data-draft" if has_draft else ""
         opened: str = " open" if has_draft and not draft_cards else ""
@@ -484,6 +548,7 @@ def write_selection_report(
             warning: str = " ".join(pair["handoff"]["warnings"])
             if warning:
                 label += " " + escape(warning)
+            label += capture_note(pair.get("capture"))
             draft_attribute = " data-draft" if exportable else ""
             opened = " open" if exportable and not draft_cards else ""
             card = (
@@ -581,6 +646,7 @@ def write_selection_report(
                 "another checked photo, so cutlines in that photo were not kept away "
                 f"from them. Draw the group there too, or check those lines.</p><ul>{listed}</ul>"
             )
+    body.extend(pass_flags(plan, rows))
     routes: dict[str, Any] | None = plan.get("refinement_routes")
     if routes is not None:
         body.append(

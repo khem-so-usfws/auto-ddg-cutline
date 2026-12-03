@@ -51,6 +51,7 @@ from .geometry import (
 )
 from .group_transfer import GroupTransfer, transfer_groups
 from .local_sfm import run_local_sfm
+from .passes import CapturePasses, PassSettings, read_passes
 from .match_cache import MatchAssets, copy_database, load_matches
 from .paired import (
     CountSide,
@@ -453,6 +454,7 @@ def run_colmap(
     refinement_selection: Path | None = None,
     compare_shared_patches: bool = False,
     target_photo_percent: int | None = None,
+    pass_settings: PassSettings | None = None,
 ) -> int:
     """Analyze selected native photos and optionally append editable drafts.
 
@@ -475,6 +477,8 @@ def run_colmap(
         refinement_selection: Saved input selection for a higher-resolution review.
         compare_shared_patches: Test full-folder alignment and selection on one block.
         target_photo_percent: Soft compact-selection target as a percentage of input photos.
+        pass_settings: Group a selection plan's photos into capture passes
+            from EXIF times. None leaves passes out.
 
     Returns:
         Zero for a supported result, including a reported partial result.
@@ -721,6 +725,19 @@ def run_colmap(
                         ],
                     )
                     frames, transfers = transfer_groups(frames, group_matches)
+            passes: CapturePasses | None = None
+            if pass_settings is not None:
+                passes = read_passes(
+                    [photo.path for photo in ordered],
+                    pass_settings,
+                    fixed=selection_snapshot.get("capture_passes"),
+                )
+                manifest["capture_passes"] = passes.count
+                print(
+                    f"Capture passes: {passes.count} from EXIF times "
+                    f"({sum(time is None for time in passes.times)} photos without a time).",
+                    flush=True,
+                )
             plan: dict[str, Any] = build_selection_plan(
                 assets.database,
                 ordered,
@@ -732,6 +749,7 @@ def run_colmap(
                 refinement=refinement_selection is not None,
                 target_photo_percent=target_photo_percent,
                 refinement_routes=selection_snapshot.get("refinement_routes"),
+                passes=passes,
             )
             drafts: list[Handoff] = []
             if local_sfm:
@@ -751,6 +769,9 @@ def run_colmap(
                     local_sfm_blocks_run=len(plan["local_sfm"]["blocks"]),
                     local_sfm_draft_handoffs=len(drafts),
                 )
+                if passes is not None:
+                    for pair in plan["local_sfm"].get("drafts", []):
+                        pair["capture"] = passes.describe_pair(*pair["photos"])
                 print(
                     f"Local SfM: {len(drafts)} draft paired cutlines. Review the keep sides in the selection report.",
                     flush=True,

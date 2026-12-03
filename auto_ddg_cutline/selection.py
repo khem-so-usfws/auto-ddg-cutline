@@ -28,6 +28,7 @@ from .paired import (
     try_handoff,
     working_points,
 )
+from .passes import CapturePasses, owned_covers
 from .selection_evidence import (
     CELL_COUNT,
     GRID_COLS,
@@ -285,9 +286,11 @@ class Routes:
         overlaps: dict[IndexPair, Overlap],
         excluded: frozenset[int],
         seed_edge: int | None = None,
+        passes: CapturePasses | None = None,
     ) -> None:
         """Build an inexpensive candidate graph before proposing detailed seams."""
         self.frames: list[Frame] = frames
+        self.passes: CapturePasses | None = passes
         self.matches: dict[IndexPair, PointPair] = matches
         self.overlaps: dict[IndexPair, Overlap] = overlaps
         self.seed_frames: list[Frame] | None = (
@@ -350,16 +353,23 @@ class Routes:
                 self.failures[pair] = reason
         return self.tested[pair]
 
+    def crosses_pass(self, first: int, second: int) -> bool:
+        """Check whether a handoff joins photos from different capture passes."""
+        return self.passes is not None and self.passes.cross_pass(first, second)
+
     def paths(self, start: int, end: int, picked: set[int]) -> tuple[int, ...]:
-        """Prefer routes adding few photos, then fewer handoffs and stronger support."""
-        queue: list[tuple[int, int, float, tuple[int, ...]]] = [(0, 0, 0.0, (start,))]
+        """Prefer routes within one pass, then few added photos and handoffs."""
+        queue: list[tuple[int, int, int, float, tuple[int, ...]]] = [
+            (0, 0, 0, 0.0, (start,))
+        ]
         seen: set[int] = set()
         while queue:
+            crossings: int
             additions: int
             hops: int
             cost: float
             path: tuple[int, ...]
-            additions, hops, cost, path = heapq.heappop(queue)
+            crossings, additions, hops, cost, path = heapq.heappop(queue)
             current: int = path[-1]
             if current == end:
                 return path
@@ -376,9 +386,17 @@ class Routes:
                         self.overlaps[pair].held_out_supported
                         / self.overlaps[pair].held_out_count
                     )
+                    # A cut between passes risks birds that moved between
+                    # circuits, so it is used only when no same-pass route exists.
                     heapq.heappush(
                         queue,
-                        (extra, hops + 1, cost + 1 - confidence, (*path, candidate)),
+                        (
+                            crossings + int(self.crosses_pass(current, candidate)),
+                            extra,
+                            hops + 1,
+                            cost + 1 - confidence,
+                            (*path, candidate),
+                        ),
                     )
         return ()
 
@@ -616,6 +634,7 @@ def plan_refined_handoffs(
             routes.graph[index] & picked,
             key=lambda other: (
                 other not in linked,
+                routes.crosses_pass(index, other),
                 -routes.overlaps[pair_index(index, other)].held_out_supported,
                 other,
             ),
@@ -1183,8 +1202,27 @@ def build_selection_plan(
     refinement: bool = False,
     target_photo_percent: int | None = None,
     refinement_routes: RefinementRoutes | None = None,
+    passes: CapturePasses | None = None,
 ) -> dict[str, Any]:
-    """Build the reviewable recommendation without changing matches or annotations."""
+    """Build the reviewable recommendation without changing matches or annotations.
+
+    Args:
+        database: COLMAP database with verified matches.
+        photos: Input photos in index order.
+        frames: Working frames for the same photos.
+        verified: Verified pairs and their inlier counts.
+        rules: Analyst pins and exclusions.
+        report: Progress reporter.
+        counting_order: Analyst-selected counting photos, if fixed.
+        refinement: Whether this is a native-resolution refinement.
+        target_photo_percent: Optional compact-selection target.
+        refinement_routes: Saved route requests for a refinement.
+        passes: Capture passes. Automatic selection gives each area to one
+            pass, and handoffs prefer photos from the same pass.
+
+    Returns:
+        The selection plan saved as selection-plan.json.
+    """
     cv2.setRNGSeed(0)
     name_index: dict[str, int] = {photo.path.name: i for i, photo in enumerate(photos)}
     with report.phase("selection_rank_pairs"):
@@ -1238,6 +1276,9 @@ def build_selection_plan(
         documented: list[set[int]]
         covers: list[set[Tile]]
         documented, covers = coverage_sets(overlaps, len(photos))
+        owned: dict[int, int] = {}
+        if passes is not None and counting_order is None:
+            covers, owned = owned_covers(covers, passes, rules.exclude)
         quality: list[dict[Tile, float]] | None = (
             sharpness_weights(overlaps, covers, rules) if focus is not None else None
         )
@@ -1257,6 +1298,8 @@ def build_selection_plan(
             extra = expanded_pair_order(counts, screened, covers, before, rules)
             assess(extra, "additional verified overlaps checked")
             documented, covers = coverage_sets(overlaps, len(photos))
+            if passes is not None:
+                covers, owned = owned_covers(covers, passes, rules.exclude)
             quality = sharpness_weights(overlaps, covers, rules)
             baseline_on_expanded = recommend(covers, rules, quality=quality)
     restore_routes: dict[IndexPair, list[int]] = {}
@@ -1269,6 +1312,7 @@ def build_selection_plan(
             overlaps,
             rules.exclude,
             seed_edge=REFINEMENT_SEED_EDGE if refinement else None,
+            passes=passes,
         )
         if target is not None:
             picked, protected = compact_recommendation(
@@ -1395,6 +1439,8 @@ def build_selection_plan(
         plan["summary"]["photos_with_sharper_alternatives"] = sum(
             bool(row["cells_with_sharper_alternative"]) for row in rows
         )
+    if passes is not None:
+        add_capture_passes(plan, passes, owned)
     if refined_routes is not None:
         plan["refinement_routes"] = refined_routes
         plan["summary"].update(
@@ -1404,3 +1450,37 @@ def build_selection_plan(
             unlinked_added_photos=len(refined_routes["unlinked_added_photos"]),
         )
     return plan
+
+
+def add_capture_passes(
+    plan: dict[str, Any], passes: CapturePasses, owned: dict[int, int]
+) -> None:
+    """Record passes and flag cutlines between passes or far apart in time.
+
+    Args:
+        plan: Selection plan to extend in place.
+        passes: Capture times and pass numbers.
+        owned: Documented areas given to each pass, if ownership was applied.
+    """
+    names: list[str] = [row["name"] for row in plan["photos"]]
+    for row in plan["photos"]:
+        time: Any = passes.times[row["index"]]
+        row["capture_time"] = None if time is None else time.isoformat()
+        row["pass"] = passes.passes[row["index"]]
+    cross: int = 0
+    moved: int = 0
+    for entry in plan["overlap_pairs"]:
+        if "handoff" not in entry:
+            continue
+        capture: dict[str, Any] = passes.describe_pair(*entry["photos"])
+        entry["capture"] = capture
+        cross += capture["cross_pass"]
+        moved += capture["birds_may_have_moved"]
+    summary: dict[str, Any] = passes.describe(names)
+    summary["owned_areas_by_pass"] = {str(key): value for key, value in owned.items()}
+    plan["capture_passes"] = summary
+    plan["summary"].update(
+        capture_passes=passes.count,
+        cross_pass_handoffs=cross,
+        moved_bird_warnings=moved,
+    )
