@@ -39,8 +39,9 @@ OVERVIEW_MIN_PAIRS: Final[int] = 3
 OVERVIEW_SHARE: Final[float] = 0.75
 MIN_SCALE_MATCHES: Final[int] = 12
 SCALE_RANSAC_PX: Final[float] = 8.0
-# EXIF lives in the first APP1 segment, which is at most 64 KiB.
-JPEG_HEADER_BYTES: Final[int] = 128 * 1024
+# EXIF lives in an APP1 segment of at most 64 KiB, after any APP0 or ICC
+# profile segments, so read enough to pass a few of those.
+JPEG_HEADER_BYTES: Final[int] = 512 * 1024
 TIFF_HEADER_BYTES: Final[int] = 1024 * 1024
 EXIF_IFD_POINTER: Final[int] = 0x8769
 DATE_TIME_ORIGINAL: Final[int] = 0x9003

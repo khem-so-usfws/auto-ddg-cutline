@@ -870,8 +870,23 @@ def run_colmap(
                     "Comparing photo selection using whole-folder sparse alignment.",
                     flush=True,
                 )
+                # The pilot compares selections, so overviews stay uncounted there too.
+                pilot_rules: Rules = replace(
+                    rules,
+                    exclude=rules.exclude
+                    | rules.overview
+                    | (passes.overview_indices if passes is not None else frozenset()),
+                )
                 pilot: dict[str, Any] = run_shared_patch_pilot(
-                    plan, engine, flags, assets, photos, frames, rules, job, report
+                    plan,
+                    engine,
+                    flags,
+                    assets,
+                    photos,
+                    frames,
+                    pilot_rules,
+                    job,
+                    report,
                 )
                 plan["shared_patch_pilot"] = pilot
                 manifest["shared_patch_pilot"] = {
