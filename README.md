@@ -185,9 +185,20 @@ The tests cover verified match decoding, paired clipping and keep sides, annotat
 During November 2026, OpenAI ChatGPT and Codex (GPT-6 model family) helped
 generate and revise Python code, automated tests, and documentation for this
 companion, including photo selection, cutline refinement, and the Windows
-launcher. Automated tests check matching, selection, refinement, and export.
-The project maintainer is responsible for reviewing changes, validating the
-Windows release, and approving the released software.
+launcher.
+
+During December 2026, Anthropic Claude, through Claude Code, reviewed the 0.1.5
+code for defects and helped generate and revise Python code, automated tests,
+release notes, and documentation for releases 0.1.6 and 0.1.7. This work
+included refined-export safeguards, GPU error evidence and the GPU probe,
+carrying protect_group polygons between photos, capture-pass and section
+grouping, overview-photo detection, and the pass report. Claude also analyzed
+selection plans and run manifests from two colonies so its pass and section
+rules could be checked against the maintainer's labels.
+
+Automated tests check matching, selection, refinement, capture passes, and
+export. The project maintainer is responsible for reviewing changes, validating
+the Windows release, and approving the released software.
 
 Any use of trade, firm, or product names is for descriptive purposes only and
 does not imply endorsement by the U.S. Government.
