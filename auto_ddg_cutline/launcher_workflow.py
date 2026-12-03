@@ -29,7 +29,7 @@ from .colmap_model import Photo
 from .geometry import MIN_CUTLINE_MATCHES, Coordinates
 from .milestone2 import run_colmap
 from .paired import CountSide, IndexPair, review_handoffs
-from .passes import PassSettings
+from .passes import DEFAULT_PAUSE_FACTOR, PassSettings
 from .polygons import simple_polygon
 from .selection import RefinementRoutes, pair_index
 from .sidecars import (
@@ -469,7 +469,7 @@ def refine_review(
         counting_order=list(range(len(checked))),
         refinement_selection=snapshot,
         pass_settings=(
-            PassSettings(passes["gap_seconds"], passes["moved_warning_seconds"])
+            PassSettings(passes.get("pause_factor", DEFAULT_PAUSE_FACTOR))
             if passes is not None
             else None
         ),

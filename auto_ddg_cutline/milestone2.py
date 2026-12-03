@@ -51,7 +51,14 @@ from .geometry import (
 )
 from .group_transfer import GroupTransfer, transfer_groups
 from .local_sfm import run_local_sfm
-from .passes import CapturePasses, PassSettings, read_passes
+from .passes import (
+    MIN_LINK_INLIERS,
+    CapturePasses,
+    PassSettings,
+    detect_overviews,
+    pair_scale,
+    read_passes,
+)
 from .match_cache import MatchAssets, copy_database, load_matches
 from .paired import (
     CountSide,
@@ -737,16 +744,48 @@ def run_colmap(
                     high: int
                     low, high = sorted(position[name] for name in row["images"])
                     links[low, high] = row["inliers"]
+                fixed: list[int | None] | None = selection_snapshot.get(
+                    "capture_passes"
+                )
+                overviews: dict[int, dict[str, Any]] = {}
+                if fixed is None:
+                    with report.phase("overview_detection"):
+                        # Overviews see their neighbours' terrain at a smaller scale.
+                        strong: list[IndexPair] = sorted(
+                            pair
+                            for pair, count in links.items()
+                            if count >= MIN_LINK_INLIERS
+                        )
+                        scales: dict[IndexPair, float] = {}
+                        for pair, (first, second) in indexed_matches(
+                            assets.database, ordered, strong
+                        ).items():
+                            scale: float | None = pair_scale(first, second)
+                            if scale is not None:
+                                scales[pair] = scale
+                        overviews = {
+                            index: evidence
+                            for index, evidence in detect_overviews(scales).items()
+                            if index not in rules.keep
+                        }
+                        overviews |= {
+                            index: {"source": "rules"} for index in rules.overview
+                        }
                 passes = read_passes(
                     [photo.path for photo in ordered],
                     pass_settings,
-                    fixed=selection_snapshot.get("capture_passes"),
+                    fixed=fixed,
                     links=links,
+                    overviews=overviews,
                 )
                 manifest["capture_passes"] = passes.count
+                manifest["overview_photos"] = [
+                    ordered[index].path.name for index in sorted(overviews)
+                ]
                 print(
-                    f"Capture passes: {passes.count} from EXIF times "
-                    f"({sum(time is None for time in passes.times)} photos without a time).",
+                    f"Capture passes: {passes.count} from EXIF times and overlaps, "
+                    f"{len(overviews)} overview photos, "
+                    f"{sum(time is None for time in passes.times)} photos without a time.",
                     flush=True,
                 )
             plan: dict[str, Any] = build_selection_plan(

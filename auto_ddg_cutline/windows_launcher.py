@@ -34,7 +34,6 @@ from .launcher_workflow import (
     test_installation,
 )
 from .match_cache import legacy_checkpoint
-from .passes import DEFAULT_MOVED_WARNING_SECONDS, DEFAULT_PASS_GAP_SECONDS
 from .selection import DEFAULT_TARGET_PHOTO_PERCENT
 
 DeviceChoice: TypeAlias = Literal["cpu", "auto", "gpu"]
@@ -81,8 +80,7 @@ class AnalysisOptions:
     diagnostics: bool = False
     compare_shared_patches: bool = False
     target_photo_percent: int | None = None
-    pass_gap: float = DEFAULT_PASS_GAP_SECONDS
-    moved_bird_warning: float = DEFAULT_MOVED_WARNING_SECONDS
+    capture_passes: bool = True
 
 
 def job_arguments(options: AnalysisOptions) -> list[str]:
@@ -143,14 +141,8 @@ def job_arguments(options: AnalysisOptions) -> list[str]:
         and not options.diagnostics
     ):
         args.extend(["--target-photo-percent", str(options.target_photo_percent)])
-    # The worker's defaults match the launcher's, so only changes are passed.
-    if not options.diagnostics and options.pass_gap != DEFAULT_PASS_GAP_SECONDS:
-        args.extend(["--pass-gap", f"{options.pass_gap:g}"])
-    if (
-        not options.diagnostics
-        and options.moved_bird_warning != DEFAULT_MOVED_WARNING_SECONDS
-    ):
-        args.extend(["--moved-bird-warning", f"{options.moved_bird_warning:g}"])
+    if not options.capture_passes and not options.diagnostics:
+        args.append("--no-capture-passes")
     if options.verbose:
         args.append("--verbose")
     if options.profile:
@@ -389,12 +381,7 @@ class Launcher:
             value=str(DEFAULT_TARGET_PHOTO_PERCENT)
         )
         self.threads: tk.StringVar = tk.StringVar(value="1")
-        self.pass_gap: tk.StringVar = tk.StringVar(
-            value=f"{DEFAULT_PASS_GAP_SECONDS:g}"
-        )
-        self.moved_warning: tk.StringVar = tk.StringVar(
-            value=f"{DEFAULT_MOVED_WARNING_SECONDS:g}"
-        )
+        self.capture_passes: tk.BooleanVar = tk.BooleanVar(value=True)
         self.advanced: tk.BooleanVar = tk.BooleanVar(value=False)
         self.protect_groups: tk.BooleanVar = tk.BooleanVar(value=False)
         self.replace_drafts: tk.BooleanVar = tk.BooleanVar(value=False)
@@ -595,16 +582,13 @@ class Launcher:
         ttk.Label(selection, text="Clear for full documented coverage").pack(
             side="left"
         )
-        timing: ttk.Frame = ttk.Frame(self.advanced_panel)
-        timing.grid(row=6, column=0, sticky="ew", pady=3)
-        ttk.Label(timing, text="New pass after gap (s)").pack(side="left")
-        gap: ttk.Entry = ttk.Entry(timing, textvariable=self.pass_gap, width=5)
-        gap.pack(side="left", padx=6)
-        ttk.Label(timing, text="Birds may have moved after (s)").pack(side="left")
-        moved: ttk.Entry = ttk.Entry(timing, textvariable=self.moved_warning, width=5)
-        moved.pack(side="left", padx=6)
-        self.editors.extend((gap, moved))
-        ttk.Label(timing, text="0 gap turns passes off").pack(side="left")
+        grouping: ttk.Checkbutton = ttk.Checkbutton(
+            self.advanced_panel,
+            text="Group photos into capture passes",
+            variable=self.capture_passes,
+        )
+        grouping.grid(row=6, column=0, sticky="w", pady=3)
+        self.editors.append(grouping)
 
     def toggle_advanced(self) -> None:
         """Keep diagnostics and tuning out of the main workflow."""
@@ -1073,15 +1057,6 @@ class Launcher:
                         "Extraction percentage must be greater than 0 and at most 100."
                     )
             threads: int = 1 if reuse else cpu_worker_count(self.threads.get())
-            try:
-                pass_gap: float = float(self.pass_gap.get().strip() or "0")
-                moved_warning: float = float(self.moved_warning.get().strip())
-            except ValueError as error:
-                raise ValueError("Enter pass timing in seconds, such as 60.") from error
-            if pass_gap < 0 or moved_warning <= 0:
-                raise ValueError(
-                    "The pass gap must be 0 or more and the moved-bird warning above 0."
-                )
             args: list[str] = job_arguments(
                 AnalysisOptions(
                     self.folder,
@@ -1098,8 +1073,7 @@ class Launcher:
                     diagnostics=diagnostics,
                     compare_shared_patches=self.compare_shared_patches.get(),
                     target_photo_percent=target_percent,
-                    pass_gap=pass_gap,
-                    moved_bird_warning=moved_warning,
+                    capture_passes=self.capture_passes.get(),
                 )
             )
         except (OSError, ValueError) as error:

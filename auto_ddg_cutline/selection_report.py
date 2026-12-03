@@ -43,6 +43,7 @@ th, td { border-bottom: 1px solid #c8d6d7; padding: .35rem .65rem; text-align: l
 .pass-scroll { overflow-x: auto; }
 .pass-timeline .tick { stroke: #8a9ba0; stroke-width: 2; }
 .pass-timeline .counted { fill: #257de0; stroke: white; stroke-width: 2; }
+.pass-timeline .overview { fill: white; stroke: #172c33; stroke-width: 2; }
 .pass-timeline text { fill: #172c33; font: 12px system-ui, sans-serif; }
 .pass-timeline .axis { fill: #385761; }
 .pass-table { overflow-x: auto; }
@@ -373,32 +374,27 @@ def photo_card(
 
 
 def capture_note(capture: dict[str, Any] | None) -> str:
-    """Describe a cutline's capture timing when it needs a second look.
+    """Describe a cutline that joins two capture passes.
 
     Args:
         capture: The pair's capture entry from selection-plan.json, if any.
 
     Returns:
-        Report text, empty when the pair is within one pass and close in time.
+        Report text, empty when the pair is within one pass.
     """
-    if not capture:
+    if not capture or not capture["cross_pass"]:
         return ""
-    note: str = ""
-    if capture["cross_pass"]:
-        first, second = capture["passes"]
-        note += (
-            f" Joins pass {first} to pass {second}: check the overlap from both angles."
-        )
-    if capture["birds_may_have_moved"]:
-        note += (
-            f' Taken {capture["seconds_apart"]:g} s apart: birds near the line may '
-            "have moved."
-        )
-    return note
+    first, second = capture["passes"]
+    apart: float | None = capture["seconds_apart"]
+    timing: str = f", {apart:g} s apart" if apart is not None else ""
+    return (
+        f" Joins pass {first} to pass {second}{timing}: check the overlap from both "
+        "angles, and birds that may have moved between the photos."
+    )
 
 
 def pass_flags(plan: dict[str, Any], rows: list[dict[str, Any]]) -> list[str]:
-    """Summarize capture passes and the cutlines that join them.
+    """Summarize capture passes, overviews and the cutlines that join passes.
 
     Args:
         plan: Selection plan.
@@ -418,12 +414,36 @@ def pass_flags(plan: dict[str, Any], rows: list[dict[str, Any]]) -> list[str]:
         for item in passes["passes"]
     )
     parts: list[str] = [
-        f'<p>Found {summary["capture_passes"]} capture passes, starting a new pass '
-        f'after a {passes["gap_seconds"]:g} s gap. '
-        f'{summary["cross_pass_handoffs"]} cutlines join two passes and '
-        f'{summary["moved_bird_warnings"]} join photos taken more than '
-        f'{passes["moved_warning_seconds"]:g} s apart.</p><ul>{listed}</ul>'
+        f'<p>Found {summary["capture_passes"]} capture passes from capture times and '
+        f"overlaps. A pass ends at a pause longer than "
+        f'{passes.get("pause_factor", 5):g} times the usual shooting interval with no '
+        "overlap, or where photos return to terrain from earlier in the pass. "
+        f'{summary["cross_pass_handoffs"]} cutlines join two passes.</p>'
+        f"<ul>{listed}</ul>"
     ]
+    overviews: list[dict[str, Any]] = passes.get("overview_photos", [])
+    if overviews:
+        items: str = "".join(
+            f'<li><a href="#photo-{item["photo"]}">{escape(item["name"])}</a>'
+            + (
+                f' before pass {item["before_pass"]}'
+                if item.get("before_pass") is not None
+                else ""
+            )
+            + (
+                f': shows {item["smaller_neighbours"]} of {item["pairs"]} matched '
+                f'photos at under half their size (median {item["median_neighbour_size"]:g})'
+                if item.get("source") == "detected"
+                else ": listed as an overview in the selection rules"
+            )
+            + "</li>"
+            for item in overviews
+        )
+        parts.append(
+            f"<p>{len(overviews)} overview photos are left out of passes, sections "
+            "and counting. Add a photo to <code>keep</code> in the selection rules "
+            f"to count it anyway.</p><ul>{items}</ul>"
+        )
     missing: list[int] = passes["photos_without_capture_time"]
     if missing:
         parts.append(
@@ -463,7 +483,8 @@ def pass_timeline(plan: dict[str, Any], rows: list[dict[str, Any]]) -> str:
 
     Every photo is a grey tick at its time since the pass started. Counting
     photos are blue dots labeled with their section number, so sections are
-    read from text rather than from many colors.
+    read from text rather than from many colors. Overview photos are hollow
+    rings at the start of the pass they introduce.
 
     Args:
         plan: Selection plan with capture passes.
@@ -473,11 +494,16 @@ def pass_timeline(plan: dict[str, Any], rows: list[dict[str, Any]]) -> str:
         An inline SVG, or an empty string without timed passes.
     """
     sections: dict[int, int] = section_of(plan)
+    capture: dict[str, Any] = plan["capture_passes"]
+    overviews: dict[int, list[int]] = defaultdict(list)
+    for item in capture.get("overview_photos", []):
+        if item.get("before_pass") is not None:
+            overviews[item["before_pass"]].append(item["photo"])
     tracks: list[tuple[int, list[tuple[float, int]]]] = []
-    for item in plan["capture_passes"]["passes"]:
+    for item in capture["passes"]:
         stamps: list[tuple[datetime, int]] = sorted(
             (datetime.fromisoformat(rows[i]["capture_time"]), i)
-            for i in item["photos"]
+            for i in [*item["photos"], *overviews.get(item["pass"], [])]
             if rows[i].get("capture_time")
         )
         if stamps:
@@ -502,10 +528,21 @@ def pass_timeline(plan: dict[str, Any], rows: list[dict[str, Any]]) -> str:
             x: float = TIMELINE_LABEL + plot * offset / span
             name: str = escape(rows[index]["name"])
             section: int | None = sections.get(index)
+            overview: bool = bool(rows[index].get("overview"))
             # Hit target wider than the 2 px tick, with a native tooltip.
             tip: str = f"{name}, {offset:.0f} s into pass {number}" + (
-                f", counting photo in section {section}" if section else ""
+                ", overview photo"
+                if overview
+                else (f", counting photo in section {section}" if section else "")
             )
+            if overview:
+                dots.append(
+                    f'<g><title>{tip}</title><a href="#photo-{index}">'
+                    f'<circle class="overview" cx="{x:.1f}" cy="{y:.1f}" r="5"/></a>'
+                    f'<text x="{x:.1f}" y="{y + 20:.1f}" text-anchor="middle">'
+                    "overview</text></g>"
+                )
+                continue
             marks.append(
                 f'<g><title>{tip}</title><rect x="{x - 4:.1f}" y="{y - 10:.1f}" '
                 f'width="8" height="20" fill="transparent"/>'
@@ -532,7 +569,9 @@ def pass_timeline(plan: dict[str, Any], rows: list[dict[str, Any]]) -> str:
         '<div class="pass-scroll">'
         f'<svg class="pass-timeline" viewBox="0 0 {TIMELINE_WIDTH} {height}" '
         'role="img" aria-label="Photos in each capture pass, with counting photos '
-        'marked by section number">' + "".join(marks) + "</svg></div>"
+        'marked by section number and overview photos as rings">'
+        + "".join(marks)
+        + "</svg></div>"
     )
 
 
@@ -550,12 +589,25 @@ def section_pass_table(
         An HTML table with one row per section and one column per pass.
     """
     rows: list[dict[str, Any]] = plan["photos"]
-    numbers: list[int] = [item["pass"] for item in plan["capture_passes"]["passes"]]
+    capture_passes: dict[str, Any] = plan["capture_passes"]
+    numbers: list[int] = [item["pass"] for item in capture_passes["passes"]]
+    runs: dict[int, dict[str, Any]] = {
+        item["section"]: item for item in capture_passes.get("sections_from_passes", [])
+    }
+    joins_by_run: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for join in capture_passes.get("section_joins", []):
+        joins_by_run[join["sections"][0]].append(join)
     capture: dict[tuple[int, ...], dict[str, Any]] = {
         tuple(pair["photos"]): pair["capture"]
         for pair in plan["overlap_pairs"]
         if "capture" in pair
     }
+
+    def pair_link(pair: IndexPair, text: str) -> str:
+        """Link a cutline description to its pair card when there is one."""
+        anchor: str | None = previews.get(pair)
+        return f'<a href="#{anchor}">{text}</a>' if anchor else text
+
     head: str = "".join(f"<th>Pass {number}</th>" for number in numbers)
     body: list[str] = []
     for section in plan["sections"]:
@@ -573,23 +625,50 @@ def section_pass_table(
                 + "</details></td>"
             )
         untimed: int = sum(rows[i].get("pass") is None for i in order)
+        starts: list[str] = [
+            f'{escape(rows[runs[run]["photos"][0]]["name"])}: '
+            f'{escape(runs[run]["started_because"])}'
+            for run in section.get("pass_sections", [])
+            if run in runs and runs[run]["photos"]
+        ]
         joins: list[str] = []
-        for walk in section["handoff_walks"]:
-            for first, second in zip(walk, walk[1:]):
-                pair: IndexPair = (min(first, second), max(first, second))
-                details: dict[str, Any] | None = capture.get(pair)
-                if details and details["cross_pass"]:
-                    a, b = details["passes"]
-                    text: str = f"pass {a} → {b}, {details['seconds_apart']:g} s apart"
-                    anchor: str | None = previews.get(pair)
-                    joins.append(f'<a href="#{anchor}">{text}</a>' if anchor else text)
+        for run in section.get("pass_sections", []):
+            for join in joins_by_run[run]:
+                a, b = join["photos"]
+                pair: IndexPair = (min(a, b), max(a, b))
+                details: dict[str, Any] = capture.get(pair, {})
+                text: str = (
+                    f"pass {details['passes'][0]} → {details['passes'][1]}, "
+                    f"{details['seconds_apart']:g} s apart"
+                    if details.get("cross_pass")
+                    else "within a pass"
+                )
+                joins.append(
+                    pair_link(pair, f"{rows[a]['name']} / {rows[b]['name']} ({text})")
+                )
+        if "pass_sections" not in section:
+            # Sections built without passes: report any cutline that crosses one.
+            for walk in section["handoff_walks"]:
+                for first, second in zip(walk, walk[1:]):
+                    pair = (min(first, second), max(first, second))
+                    details = capture.get(pair, {})
+                    if details.get("cross_pass"):
+                        joins.append(
+                            pair_link(
+                                pair,
+                                f"pass {details['passes'][0]} → {details['passes'][1]}, "
+                                f"{details['seconds_apart']:g} s apart",
+                            )
+                        )
         body.append(
             f'<tr><th>Section {section["id"]}</th>{"".join(cells)}'
-            f"<td>{untimed}</td><td>{'; '.join(joins) or 'none'}</td></tr>"
+            f"<td>{untimed}</td><td>{'<br>'.join(starts) or '—'}</td>"
+            f"<td>{'; '.join(joins) or 'none'}</td></tr>"
         )
     return (
         '<div class="pass-table"><table><thead><tr><th>Counting photos</th>'
-        f"{head}<th>No time</th><th>Cutlines between passes</th></tr></thead>"
+        f"{head}<th>No time</th><th>Runs start at</th>"
+        "<th>Cutlines joining runs</th></tr></thead>"
         f'<tbody>{"".join(body)}</tbody></table></div>'
     )
 
@@ -696,8 +775,17 @@ def write_selection_report(
         for row in rows
         if row["index"] not in proposed and row["state"] == "coverage review"
     ]
+    overviews: list[int] = [
+        row["index"]
+        for row in rows
+        if row.get("overview") and row["index"] not in proposed
+    ]
     remaining: list[int] = sorted(
-        set(range(len(rows))) - proposed - set(excluded) - set(needs_review)
+        set(range(len(rows)))
+        - proposed
+        - set(excluded)
+        - set(needs_review)
+        - set(overviews)
     )
     local: dict[str, Any] | None = plan.get("local_sfm")
     local_pairs: set[tuple[int, ...]] = (
@@ -1023,10 +1111,11 @@ def write_selection_report(
         ("Check for unique coverage or clearer detail", needs_review),
         ("Other candidate omissions", remaining),
         ("Analyst exclusions", excluded),
+        ("Overview photos", overviews),
     ):
         if indexes:
             body.append(photo_gallery(label, indexes))
-    if not (needs_review or remaining or excluded):
+    if not (needs_review or remaining or excluded or overviews):
         body.append("<p>All photos are in the counting set.</p>")
 
     body.append(

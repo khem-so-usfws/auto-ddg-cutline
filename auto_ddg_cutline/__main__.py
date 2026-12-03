@@ -14,8 +14,7 @@ from .colmap import DEFAULT_CPU_THREADS, Device
 from .geometry import Coordinates, Frame, Method, Orientation, Seam, load_frame, propose
 from .milestone2 import ColmapOutput, run_colmap
 from .passes import (
-    DEFAULT_MOVED_WARNING_SECONDS,
-    DEFAULT_PASS_GAP_SECONDS,
+    DEFAULT_PAUSE_FACTOR,
     PassSettings,
 )
 from .review import write_review
@@ -101,20 +100,17 @@ def parser() -> argparse.ArgumentParser:
         help="assess additional verified overlaps and target a compact counting set",
     )
     arguments.add_argument(
-        "--pass-gap",
-        type=float,
-        default=DEFAULT_PASS_GAP_SECONDS,
-        metavar="SECONDS",
-        help="start a new capture pass after this EXIF time gap; 0 turns passes off "
-        f"(default: {DEFAULT_PASS_GAP_SECONDS:g})",
+        "--no-capture-passes",
+        action="store_true",
+        help="do not group photos into capture passes from EXIF times and overlaps",
     )
     arguments.add_argument(
-        "--moved-bird-warning",
+        "--pass-pause-factor",
         type=float,
-        default=DEFAULT_MOVED_WARNING_SECONDS,
-        metavar="SECONDS",
-        help="flag cutline photos taken further apart than this "
-        f"(default: {DEFAULT_MOVED_WARNING_SECONDS:g})",
+        default=DEFAULT_PAUSE_FACTOR,
+        metavar="FACTOR",
+        help="without overlap, a gap this many times the usual shooting interval "
+        f"starts a new pass (testing; default: {DEFAULT_PAUSE_FACTOR:g})",
     )
     arguments.add_argument(
         "--run-local-sfm",
@@ -368,10 +364,8 @@ def run(args: argparse.Namespace) -> int:
         raise ValueError("--target-photo-percent requires automatic COLMAP selection.")
     if args.run_local_sfm and args.output != "selection-plan":
         raise ValueError("--run-local-sfm requires --output selection-plan.")
-    if args.pass_gap < 0:
-        raise ValueError("--pass-gap must be zero or a positive number of seconds.")
-    if args.moved_bird_warning <= 0:
-        raise ValueError("--moved-bird-warning must be a positive number of seconds.")
+    if args.pass_pause_factor <= 1:
+        raise ValueError("--pass-pause-factor must be greater than 1.")
     if args.list or (args.select is None and not args.all):
         print("Available photos")
         for index, path in enumerate(images, start=1):
@@ -452,8 +446,8 @@ def run(args: argparse.Namespace) -> int:
             counting_order=counting_order,
             target_photo_percent=args.target_photo_percent,
             pass_settings=(
-                PassSettings(args.pass_gap, args.moved_bird_warning)
-                if args.output == "selection-plan" and args.pass_gap > 0
+                PassSettings(args.pass_pause_factor)
+                if args.output == "selection-plan" and not args.no_capture_passes
                 else None
             ),
         )

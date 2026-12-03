@@ -1,10 +1,11 @@
-"""Group photos into helicopter passes from their EXIF capture times.
+"""Group photos into capture passes and sections from EXIF times and overlaps.
 
-A colony is often photographed on more than one circuit of the island. Photos
-from different passes can show the same ledge from very different angles and
-minutes apart, after birds have moved. This module reads capture times without
-extra dependencies, splits the folder into passes at long time gaps, and gives
-each documented area to one pass so the counting set avoids mixing views.
+A colony is often photographed on more than one circuit, and one circuit can
+cover several rocks. Photos from different passes can show the same ledge from
+very different angles. This module reads capture times without extra
+dependencies, recognizes overview photos taken from further away, splits the
+rest into passes and continuous sections, and gives each documented area to
+one pass so the counting set avoids mixing views.
 """
 
 from __future__ import annotations
@@ -14,20 +15,30 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from statistics import median
 from typing import Any, Final, TypeVar
 
-DEFAULT_PASS_GAP_SECONDS: Final[float] = 60.0
-DEFAULT_MOVED_WARNING_SECONDS: Final[float] = 120.0
+import cv2
+import numpy as np
+from numpy.typing import NDArray
+
+DEFAULT_PAUSE_FACTOR: Final[float] = 5.0
+# A pause must also last this long, so jitter in rapid shooting never splits.
+MIN_PAUSE_SECONDS: Final[float] = 2.0
+# The usual shooting interval is the median of this many preceding intervals.
+ROLLING_INTERVALS: Final[int] = 10
 # Inliers for two photos to count as overlapping, as in strong shortlist links.
 MIN_LINK_INLIERS: Final[int] = 24
-# A photo can follow a blurred or sky-only frame and still continue its pass.
+# A photo can follow a blurred or sky-only frame and still continue its run.
 LOOKBACK_PHOTOS: Final[int] = 3
 # Matching a photo at least this far back in the pass means the terrain repeats.
 REVISIT_BACK_PHOTOS: Final[int] = 8
-# Without overlap, a gap this many times the usual interval (and at least
-# MIN_PAUSE_SECONDS) ends a pass even when it is shorter than the gap setting.
-PAUSE_FACTOR: Final[float] = 5.0
-MIN_PAUSE_SECONDS: Final[float] = 2.0
+# An overview shows most of its neighbours at under this fraction of their size.
+OVERVIEW_SCALE: Final[float] = 0.5
+OVERVIEW_MIN_PAIRS: Final[int] = 3
+OVERVIEW_SHARE: Final[float] = 0.75
+MIN_SCALE_MATCHES: Final[int] = 12
+SCALE_RANSAC_PX: Final[float] = 8.0
 # EXIF lives in the first APP1 segment, which is at most 64 KiB.
 JPEG_HEADER_BYTES: Final[int] = 128 * 1024
 TIFF_HEADER_BYTES: Final[int] = 1024 * 1024
@@ -47,43 +58,57 @@ Item = TypeVar("Item")
 
 @dataclass(frozen=True)
 class PassSettings:
-    """Thresholds for splitting passes and flagging slow handoffs.
+    """How long a break must be, relative to the shooting rhythm, to end a pass.
 
     Attributes:
-        gap_seconds: A capture gap longer than this starts a new pass.
-        moved_warning_seconds: Cutline photos taken further apart than this
-            get a warning that birds may have moved.
+        pause_factor: Without overlap, a gap longer than this many times the
+            usual shooting interval (and at least MIN_PAUSE_SECONDS) starts a
+            new pass.
     """
 
-    gap_seconds: float = DEFAULT_PASS_GAP_SECONDS
-    moved_warning_seconds: float = DEFAULT_MOVED_WARNING_SECONDS
+    pause_factor: float = DEFAULT_PAUSE_FACTOR
 
     def __post_init__(self) -> None:
-        """Reject thresholds that cannot describe a survey."""
-        if not self.gap_seconds > 0 or not self.moved_warning_seconds > 0:
-            raise ValueError("Pass gap and moved-bird warning must be positive.")
+        """Reject a factor that cannot describe a pause."""
+        if not self.pause_factor > 1:
+            raise ValueError("The pass pause factor must be greater than 1.")
 
 
 @dataclass(frozen=True)
 class CapturePasses:
-    """Capture time and pass number for every input photo.
+    """Capture time, pass and section for every input photo.
 
     Attributes:
         times: EXIF capture time per photo, or None when it is missing.
-        passes: One-based pass number per photo, or None without a time.
-        settings: Thresholds used to build the passes.
+        passes: One-based pass number per photo; None without a time or for
+            an overview.
+        settings: Pause factor used to build the passes.
         boundaries: The photo and reason that started each pass.
+        sections: One-based continuous run per photo, numbered across passes;
+            empty when sections were not built, such as in a refinement.
+        section_starts: The photo, pass and reason that started each section.
+        overviews: Overview photo indices with the evidence that marked them.
+        overview_passes: The pass each overview photo was taken before.
     """
 
     times: tuple[datetime | None, ...]
     passes: tuple[int | None, ...]
     settings: PassSettings
     boundaries: tuple[dict[str, Any], ...] = ()
+    sections: tuple[int | None, ...] = ()
+    section_starts: tuple[dict[str, Any], ...] = ()
+    overviews: tuple[tuple[int, dict[str, Any]], ...] = ()
+    overview_passes: tuple[tuple[int, int | None], ...] = ()
 
     @property
     def count(self) -> int:
         """Number of passes found."""
         return len({number for number in self.passes if number is not None})
+
+    @property
+    def overview_indices(self) -> frozenset[int]:
+        """Photos recognized or listed as overviews."""
+        return frozenset(index for index, _ in self.overviews)
 
     def cross_pass(self, first: int, second: int) -> bool:
         """Check whether two photos are known to come from different passes.
@@ -123,42 +148,47 @@ class CapturePasses:
             second: Index of the other photo.
 
         Returns:
-            Pass numbers, the interval, and the two review flags.
+            Pass numbers, the interval, and whether the line joins two passes.
         """
         apart: float | None = self.seconds_apart(first, second)
         return {
             "passes": [self.passes[first], self.passes[second]],
             "seconds_apart": None if apart is None else round(apart, 1),
             "cross_pass": self.cross_pass(first, second),
-            "birds_may_have_moved": apart is not None
-            and apart > self.settings.moved_warning_seconds,
         }
 
     def describe(self, names: list[str]) -> dict[str, Any]:
-        """Summarize the passes for selection-plan.json.
+        """Summarize passes, sections and overviews for selection-plan.json.
 
         Args:
             names: Photo filenames in index order.
 
         Returns:
-            Settings, each pass's photos and time span, and photos without times.
+            Settings, each pass and section with its photos and start reason,
+            overview photos, and photos without times.
         """
+
+        def reason(item: dict[str, Any]) -> str:
+            """Spell out a start reason with the photo it refers to."""
+            text: str = item["reason"]
+            if "revisits_photo" in item:
+                text += f' first seen in {names[item["revisits_photo"]]}'
+            return text
+
+        def by_time(indices: list[int]) -> list[int]:
+            """Order photos as they were taken."""
+            return sorted(indices, key=lambda i: (self.times[i] or datetime.max, i))
+
         members: dict[int, list[int]] = defaultdict(list)
         for index, number in enumerate(self.passes):
             if number is not None:
                 members[number].append(index)
         reasons: dict[int, str] = {
-            item["pass"]: item["reason"]
-            + (
-                f' first seen in {names[item["revisits_photo"]]}'
-                if "revisits_photo" in item
-                else ""
-            )
-            for item in self.boundaries
+            item["pass"]: reason(item) for item in self.boundaries
         }
         rows: list[dict[str, Any]] = []
         for number in sorted(members):
-            indices: list[int] = members[number]
+            indices: list[int] = by_time(members[number])
             stamps: list[datetime] = [
                 time for time in (self.times[i] for i in indices) if time is not None
             ]
@@ -166,18 +196,40 @@ class CapturePasses:
                 {
                     "pass": number,
                     "photos": indices,
-                    "first_photo": names[
-                        min(indices, key=lambda i: (self.times[i] or datetime.max, i))
-                    ],
+                    "first_photo": names[indices[0]],
                     "start": min(stamps).isoformat(),
                     "end": max(stamps).isoformat(),
                     "started_because": reasons.get(number, ""),
                 }
             )
+        runs: dict[int, list[int]] = defaultdict(list)
+        for index, number in enumerate(self.sections):
+            if number is not None:
+                runs[number].append(index)
+        sections: list[dict[str, Any]] = [
+            {
+                "section": item["section"],
+                "pass": item["pass"],
+                "photos": by_time(runs[item["section"]]),
+                "started_because": reason(item),
+            }
+            for item in self.section_starts
+        ]
+        before: dict[int, int | None] = dict(self.overview_passes)
+        overviews: list[dict[str, Any]] = [
+            {
+                "photo": index,
+                "name": names[index],
+                "before_pass": before.get(index),
+                **evidence,
+            }
+            for index, evidence in self.overviews
+        ]
         return {
-            "gap_seconds": self.settings.gap_seconds,
-            "moved_warning_seconds": self.settings.moved_warning_seconds,
+            "pause_factor": self.settings.pause_factor,
             "passes": rows,
+            "sections_from_passes": sections,
+            "overview_photos": overviews,
             "photos_without_capture_time": [
                 index for index, time in enumerate(self.times) if time is None
             ],
@@ -351,41 +403,49 @@ def group_passes(
     times: list[datetime | None],
     settings: PassSettings,
     links: dict[tuple[int, int], int] | None = None,
+    overviews: dict[int, dict[str, Any]] | None = None,
 ) -> CapturePasses:
-    """Split photos into passes from capture order, time gaps and overlaps.
+    """Split photos into passes and sections from capture order and overlaps.
 
-    Photos are walked in capture order. Time alone is not exact: the
-    helicopter can hover mid-pass or start the next circuit within seconds.
-    So matches between photos decide wherever they give evidence:
+    Photos are walked in capture order, skipping overviews. Matches decide
+    wherever they give evidence, and breaks are judged against the camera's
+    own rhythm rather than a fixed number of seconds:
 
     - A photo whose strongest match is a photo taken much earlier in the
       current pass, rather than one just before it, revisits terrain and
-      starts a new pass, whatever the time gap.
-    - A photo that overlaps one of the last few photos stays in that photo's
-      pass, even after a long pause.
+      starts a new pass.
+    - A photo that overlaps one of the last few photos joins that photo's
+      pass and section, even after a long hover.
     - A photo with no overlap to the last few photos starts a new pass when
-      the time gap is also a pause: five times the usual shooting interval
-      (at least 2 s), or longer than the gap setting.
+      its gap is a pause: longer than `pause_factor` times the median of the
+      preceding intervals and at least MIN_PAUSE_SECONDS. A shorter gap keeps
+      the pass but starts a new section, such as the next rock.
 
     Args:
         times: Capture time per photo in input order.
-        settings: Pass gap and moved-bird thresholds.
+        settings: Pause factor.
         links: Verified inlier counts keyed by (lower, higher) photo index.
-            None groups by time gaps alone.
+            None splits by pauses alone.
+        overviews: Overview photos and their evidence; they join no pass.
 
     Returns:
-        Pass numbers counted from 1 in capture order, None where a time is
-        missing, and the reason each pass started.
+        Pass and section numbers counted from 1 in capture order, with the
+        reason each started.
     """
+    marked: dict[int, dict[str, Any]] = overviews or {}
     passes: list[int | None] = [None] * len(times)
-    order: list[int] = [
+    sections: list[int | None] = [None] * len(times)
+    timed: list[int] = [
         index
         for _, index in sorted(
             (time, index) for index, time in enumerate(times) if time is not None
         )
     ]
+    order: list[int] = [index for index in timed if index not in marked]
     members: dict[int, list[int]] = defaultdict(list)
     boundaries: list[dict[str, Any]] = []
+    starts: list[dict[str, Any]] = []
+    intervals: list[float] = []
 
     def link(first: int, second: int) -> int:
         """Look up verified inliers between two photos."""
@@ -400,30 +460,40 @@ def group_passes(
         assert a is not None and b is not None
         return abs((b - a).total_seconds())
 
-    def start(index: int, reason: str, revisits: int | None = None) -> None:
-        """Open a new pass at this photo."""
+    def new_section(index: int, number: int, reason: str, **extra: Any) -> None:
+        """Open a section in a pass at this photo."""
+        section: int = len(starts) + 1
+        starts.append(
+            {"section": section, "pass": number, "photo": index, "reason": reason}
+            | extra
+        )
+        sections[index] = section
+
+    def new_pass(index: int, reason: str, **extra: Any) -> None:
+        """Open a pass, and its first section, at this photo."""
         number: int = len(members) + 1
-        boundary: dict[str, Any] = {"pass": number, "photo": index, "reason": reason}
-        if revisits is not None:
-            boundary["revisits_photo"] = revisits
-        boundaries.append(boundary)
+        boundaries.append({"pass": number, "photo": index, "reason": reason} | extra)
         members[number].append(index)
         passes[index] = number
+        new_section(index, number, reason, **extra)
 
-    # The camera's usual shooting interval sets what counts as a pause. A
-    # 13 s break is long when photos are taken every 0.4 s.
-    intervals: list[float] = sorted(seconds(a, b) for a, b in zip(order, order[1:]))
-    usual: float = intervals[len(intervals) // 2] if intervals else 0.0
-    pause: float = min(
-        settings.gap_seconds, max(PAUSE_FACTOR * usual, MIN_PAUSE_SECONDS)
-    )
+    def join(index: int, number: int, section: int | None) -> None:
+        """Add a photo to an existing pass and section."""
+        members[number].append(index)
+        passes[index] = number
+        sections[index] = section
 
     for position, index in enumerate(order):
         if position == 0:
-            start(index, "first photo")
+            new_pass(index, "first photo")
             continue
         previous: int = order[position - 1]
         current: int = passes[previous] or len(members)
+        gap: float = seconds(previous, index)
+        history: list[float] = intervals[-ROLLING_INTERVALS:] or [gap]
+        usual: float = median(history)
+        pause: float = max(settings.pause_factor * usual, MIN_PAUSE_SECONDS)
+        intervals.append(gap)
         recent: list[int] = order[max(0, position - LOOKBACK_PHOTOS) : position]
         linked: list[int] = [
             other for other in recent if link(index, other) >= MIN_LINK_INLIERS
@@ -432,33 +502,106 @@ def group_passes(
         pool: list[int] = members[current]
         best: int = max(pool, key=lambda other: (link(index, other), other))
         back: int = len(pool) - 1 - pool.index(best)
-        gap: float = seconds(previous, index)
         if (
             link(index, best) >= MIN_LINK_INLIERS
             and back >= REVISIT_BACK_PHOTOS
             and link(index, best) > nearest
             and seconds(best, index) > pause
         ):
-            start(index, "revisits terrain", best)
+            new_pass(index, "revisits terrain", revisits_photo=best)
         elif linked:
-            number = passes[linked[-1]] or current
-            members[number].append(index)
-            passes[index] = number
-        elif links is None and gap <= settings.gap_seconds:
-            members[current].append(index)
-            passes[index] = current
-        elif gap > settings.gap_seconds or (links is not None and gap > pause):
-            reason: str = f"{gap:.0f} s gap" + (
-                f" (usual {usual:.1f} s) and no overlap with the photos before it"
-                if links is not None
-                else ""
+            anchor: int = linked[-1]
+            join(index, passes[anchor] or current, sections[anchor])
+        elif gap > pause:
+            detail: str = (
+                " and no overlap with the photos before it" if links is not None else ""
             )
-            start(index, reason)
+            new_pass(index, f"{gap:.0f} s pause (usual {usual:.1f} s){detail}")
+        elif links is None:
+            join(index, current, sections[previous])
         else:
-            # No matches either way and a short gap: time says it continues.
-            members[current].append(index)
-            passes[index] = current
-    return CapturePasses(tuple(times), tuple(passes), settings, tuple(boundaries))
+            # Same rhythm, new terrain: the pass moved on, such as to the next rock.
+            join(index, current, None)
+            new_section(index, current, "no overlap with the photos before it")
+
+    # Each overview introduces the next pass taken after it, or the last pass.
+    pass_starts: list[tuple[datetime, int]] = []
+    for item in boundaries:
+        started: datetime | None = times[item["photo"]]
+        assert started is not None
+        pass_starts.append((started, item["pass"]))
+    overview_passes: list[tuple[int, int | None]] = []
+    for index in sorted(marked):
+        taken: datetime | None = times[index]
+        after: int | None = None
+        if taken is not None and pass_starts:
+            later: list[int] = [n for start, n in pass_starts if start >= taken]
+            after = later[0] if later else pass_starts[-1][1]
+        overview_passes.append((index, after))
+    return CapturePasses(
+        tuple(times),
+        tuple(passes),
+        settings,
+        tuple(boundaries),
+        tuple(sections),
+        tuple(starts),
+        tuple(sorted(marked.items())),
+        tuple(overview_passes),
+    )
+
+
+def pair_scale(first: NDArray[np.float64], second: NDArray[np.float64]) -> float | None:
+    """Estimate how much larger the terrain looks in the second photo.
+
+    Args:
+        first: Matched points in the first photo.
+        second: The same points in the second photo.
+
+    Returns:
+        The scale of a robust similarity fit from first to second, or None.
+    """
+    if len(first) < MIN_SCALE_MATCHES:
+        return None
+    matrix: NDArray[np.float64] | None
+    matrix, _ = cv2.estimateAffinePartial2D(
+        first, second, method=cv2.RANSAC, ransacReprojThreshold=SCALE_RANSAC_PX
+    )
+    if matrix is None:
+        return None
+    scale: float = float(np.hypot(matrix[0, 0], matrix[1, 0]))
+    return scale if np.isfinite(scale) and scale > 0 else None
+
+
+def detect_overviews(
+    scales: dict[tuple[int, int], float],
+) -> dict[int, dict[str, Any]]:
+    """Find photos taken from further away than the photos they match.
+
+    An overview shows the same rocks smaller than each detail photo does, so
+    most of its matched neighbours appear at a fraction of their own size.
+
+    Args:
+        scales: Scale from the first photo of each pair to the second.
+
+    Returns:
+        Overview photo indices with how many pairs supported the decision.
+    """
+    sizes: dict[int, list[float]] = defaultdict(list)
+    for (first, second), scale in scales.items():
+        # A neighbour looks 1/scale times its own size in the first photo.
+        sizes[first].append(1 / scale)
+        sizes[second].append(scale)
+    found: dict[int, dict[str, Any]] = {}
+    for index, values in sizes.items():
+        smaller: int = sum(value < OVERVIEW_SCALE for value in values)
+        if smaller >= OVERVIEW_MIN_PAIRS and smaller >= OVERVIEW_SHARE * len(values):
+            found[index] = {
+                "source": "detected",
+                "pairs": len(values),
+                "smaller_neighbours": smaller,
+                "median_neighbour_size": round(median(values), 2),
+            }
+    return found
 
 
 def read_passes(
@@ -467,26 +610,28 @@ def read_passes(
     *,
     fixed: list[int | None] | None = None,
     links: dict[tuple[int, int], int] | None = None,
+    overviews: dict[int, dict[str, Any]] | None = None,
 ) -> CapturePasses:
-    """Read capture times and assign passes for a run.
+    """Read capture times and assign passes and sections for a run.
 
     Args:
         photos: Original photos in input order.
-        settings: Pass gap and moved-bird thresholds.
+        settings: Pause factor.
         fixed: Pass numbers carried from the initial analysis. A refinement
             only sees the checked photos, so regrouping them would split a
             pass wherever unchecked photos were skipped.
         links: Verified inlier counts keyed by (lower, higher) photo index.
+        overviews: Overview photos and their evidence.
 
     Returns:
-        Capture times and passes for every photo.
+        Capture times, passes, sections and overviews for every photo.
     """
     times: list[datetime | None] = [capture_time(path) for path in photos]
     if fixed is not None:
         if len(fixed) != len(photos):
             raise ValueError("Saved pass numbers do not match the checked photos.")
         return CapturePasses(tuple(times), tuple(fixed), settings)
-    return group_passes(times, settings, links)
+    return group_passes(times, settings, links, overviews)
 
 
 def owning_pass(candidates: set[int], passes: tuple[int | None, ...]) -> int | None:
